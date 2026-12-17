@@ -329,7 +329,8 @@
               metaParts.push('Hecha por ' + t.completedByName + (t.completedAtIso ? ' (' + formatCompletedLabel(t.completedAtIso) + ')' : ''));
             }
             const descLines = t.description ? docPdf.splitTextToSize('Detalle: ' + t.description, contentWidth - 12) : [];
-            const noteLines = t.staffNote ? docPdf.splitTextToSize('Nota de cierre: ' + t.staffNote, contentWidth - 12) : [];
+            const noteLabel = item.kind === 'completada' ? 'Nota de cierre' : 'Comentario';
+            const noteLines = t.staffNote ? docPdf.splitTextToSize(noteLabel + ': ' + t.staffNote, contentWidth - 12) : [];
             const h = titleLines.length * 4.5 + 4.2 + descLines.length * 3.8 + noteLines.length * 3.8 + 3;
             ensureSpace(h + 2);
 
@@ -355,7 +356,8 @@
               y += descLines.length * 3.8;
             }
             if (noteLines.length > 0) {
-              docPdf.setTextColor(15, 118, 110);
+              if (item.kind === 'completada') docPdf.setTextColor(15, 118, 110);
+              else docPdf.setTextColor(180, 83, 9);
               docPdf.text(noteLines, marginX + 6, y);
               y += noteLines.length * 3.8;
             }
@@ -422,33 +424,50 @@
     }
     testConnection();
 
-    function formatAuthErr(err) {
+    function formatAuthErr(err, context = 'staff') {
       const code = err && err.code ? String(err.code) : '';
       if (window.location.protocol === 'file:') {
-        return { message: 'Abre la página desde GitHub Pages (https://), no como archivo local.', needsProvider: false };
+        return { message: 'Estás abriendo el archivo desde tu ordenador (file://). Súbelo a GitHub Pages y ábrelo con su enlace https://...', needsProvider: false, needsDomain: false };
       }
       if (code === 'auth/operation-not-allowed') {
+        if (context === 'google') {
+          return {
+            message: 'Falta activar el proveedor "Google" en Firebase Console → Authentication → Sign-in method.',
+            needsProvider: true,
+            needsDomain: false
+          };
+        }
         return {
           message: 'Falta activar "Correo electrónico/contraseña" en Firebase Console → Authentication → Sign-in method para que los usuarios entren con nombre y contraseña.',
-          needsProvider: true
+          needsProvider: true,
+          needsDomain: false
         };
       }
       if (code === 'auth/email-already-in-use') {
-        return { message: 'Ese nombre de usuario ya existe. Elige otro distinto.', needsProvider: false };
+        return { message: 'Ese nombre de usuario ya existe. Elige otro distinto.', needsProvider: false, needsDomain: false };
       }
       if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-        return { message: 'Nombre de usuario o contraseña incorrectos.', needsProvider: false };
+        return { message: 'Nombre de usuario o contraseña incorrectos.', needsProvider: false, needsDomain: false };
       }
       if (code === 'auth/unauthorized-domain') {
+        const host = window.location.hostname || 'tuusuario.github.io';
         return {
-          message: 'Dominio (' + window.location.hostname + ') no autorizado en Firebase Console → Authentication → Settings → Authorized domains.',
-          needsProvider: false
+          message: 'Tu dominio de GitHub (' + host + ') todavía no está autorizado en Firebase para iniciar sesión con Google.',
+          needsProvider: false,
+          needsDomain: true
         };
       }
       if (code === 'auth/popup-blocked') {
-        return { message: 'El navegador bloqueó la ventana de Google. Prueba el botón de acceso directo para móvil.', needsProvider: false };
+        return { message: 'El navegador bloqueó la ventana emergente de Google. Permite las ventanas emergentes para esta web y vuelve a pulsar el botón.', needsProvider: false, needsDomain: false };
       }
-      return { message: err && err.message ? err.message : 'Error de autenticación.', needsProvider: false };
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return { message: 'Se cerró la ventana de Google antes de terminar de iniciar sesión.', needsProvider: false, needsDomain: false };
+      }
+      if (code === 'auth/network-request-failed') {
+        return { message: 'Error de red al conectar con Google o Firebase. Comprueba tu conexión e inténtalo de nuevo.', needsProvider: false, needsDomain: false };
+      }
+      const rawMsg = err && err.message ? err.message : 'Error de autenticación.';
+      return { message: code ? rawMsg + ' (' + code + ')' : rawMsg, needsProvider: false, needsDomain: false };
     }
 
     function initialFloorsState() {
@@ -464,6 +483,8 @@
       profile: null,
       authError: '',
       needsProviderHelp: false,
+      needsDomainHelp: false,
+      domainCopied: false,
       tab: 'tareas',
       tasks: [],
       floors: initialFloorsState(),
@@ -643,19 +664,22 @@
       }
     }
 
-    async function doGoogleLogin(useRedirect = false) {
+    async function doGoogleLogin() {
       state.authError = '';
       state.needsProviderHelp = false;
+      state.needsDomainHelp = false;
+      const btn = document.getElementById('btn-google-login');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Abriendo ventana de Google...';
+      }
       try {
-        if (useRedirect && window.self === window.top) {
-          await signInWithRedirect(auth, googleProvider);
-          return;
-        }
         await signInWithPopup(auth, googleProvider);
       } catch (err) {
-        const f = formatAuthErr(err);
+        const f = formatAuthErr(err, 'google');
         state.authError = f.message;
         state.needsProviderHelp = f.needsProvider;
+        state.needsDomainHelp = f.needsDomain;
         render();
       }
     }
@@ -745,9 +769,11 @@
       }
 
       const providersUrl = 'https://console.firebase.google.com/project/' + FIREBASE_CONFIG.projectId + '/authentication/providers';
+      const domainsUrl = 'https://console.firebase.google.com/project/' + FIREBASE_CONFIG.projectId + '/authentication/settings';
 
       if (!state.user || !state.profile) {
-        const isTop = window.self === window.top;
+        const currentHost = window.location.hostname || '';
+        const isFileProtocol = window.location.protocol === 'file:';
         root.innerHTML = `
           <div class="min-h-screen bg-slate-50 flex items-center justify-center p-4 sm:p-8">
             <div class="max-w-4xl w-full space-y-6">
@@ -755,10 +781,23 @@
                 <h1 class="text-2xl sm:text-3xl font-bold text-slate-900">HotelTareas</h1>
                 <p class="text-sm text-slate-600">Control de tareas por plantas y habitaciones. Entra con tu usuario y contraseña o accede con Google como administrador.</p>
               </div>
+              ${isFileProtocol ? `
+                <div class="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-950">
+                  Has abierto el archivo directamente desde tu dispositivo (<code>file://</code>). Para iniciar sesión con Google y conectar con Firebase, ábrelo desde tu enlace público de GitHub Pages (<code>https://tuusuario.github.io/...</code>).
+                </div>
+              ` : ''}
               ${state.authError ? `
-                <div class="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 text-xs text-rose-900 space-y-1.5">
-                  <div>${esc(state.authError)}</div>
+                <div class="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3.5 text-xs text-rose-900 space-y-2">
+                  <div class="font-semibold">${esc(state.authError)}</div>
                   ${state.needsProviderHelp ? '<a href="' + esc(providersUrl) + '" target="_blank" rel="noreferrer" class="inline-block font-semibold underline">Abrir Firebase Console → Sign-in method</a>' : ''}
+                  ${state.needsDomainHelp ? `
+                    <div class="bg-white border border-rose-200 rounded-lg p-3 space-y-2 text-slate-800">
+                      <div class="font-semibold text-slate-900">Cómo activarlo en 30 segundos (solo se hace una vez):</div>
+                      <div>1. Copia tu dominio exacto: <span class="font-mono-tabular font-bold bg-slate-100 px-1.5 py-0.5 rounded">${esc(currentHost)}</span> <button type="button" id="btn-copy-host" class="ml-1.5 px-2 py-0.5 text-[11px] font-medium border border-slate-300 rounded bg-slate-50 hover:bg-slate-100">${state.domainCopied ? '¡Copiado!' : 'Copiar dominio'}</button></div>
+                      <div>2. Abre <a href="${esc(domainsUrl)}" target="_blank" rel="noreferrer" class="font-semibold text-teal-700 underline">Firebase Console → Authentication → Settings → Authorized domains</a>.</div>
+                      <div>3. Pulsa <strong>Add domain</strong>, pega <span class="font-mono-tabular font-semibold">${esc(currentHost)}</span> y guarda. Después vuelve aquí y pulsa de nuevo <strong>Acceder con Google</strong>.</div>
+                    </div>
+                  ` : ''}
                 </div>
               ` : ''}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
@@ -795,18 +834,29 @@
                     </div>
                   </div>
                   <div class="space-y-2">
-                    <button id="btn-google-login" class="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-lg">Acceder con Google (Administrador)</button>
-                    ${isTop ? '<button id="btn-google-redirect" class="w-full py-2 px-4 border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-medium rounded-lg">Entrar sin ventana emergente (móvil)</button>' : ''}
+                    <button type="button" id="btn-google-login" class="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-lg disabled:opacity-60">Acceder con Google (Administrador)</button>
                   </div>
                 </section>
               </div>
             </div>
           </div>`;
 
+        const copyHostBtn = document.getElementById('btn-copy-host');
+        if (copyHostBtn) {
+          copyHostBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(currentHost);
+              state.domainCopied = true;
+              render();
+            } catch {}
+          };
+        }
+
         document.getElementById('staff-login-form').onsubmit = async (e) => {
           e.preventDefault();
           state.authError = '';
           state.needsProviderHelp = false;
+          state.needsDomainHelp = false;
           const fd = new FormData(e.target);
           const u = normalizeUsername(fd.get('uname'));
           const p = String(fd.get('upass') || '');
@@ -814,15 +864,14 @@
           try {
             await signInWithEmailAndPassword(auth, staffUsernameToEmail(u), p);
           } catch (err) {
-            const f = formatAuthErr(err);
+            const f = formatAuthErr(err, 'staff');
             state.authError = f.message;
             state.needsProviderHelp = f.needsProvider;
+            state.needsDomainHelp = f.needsDomain;
             render();
           }
         };
-        document.getElementById('btn-google-login').onclick = () => doGoogleLogin(false);
-        const rBtn = document.getElementById('btn-google-redirect');
-        if (rBtn) rBtn.onclick = () => doGoogleLogin(true);
+        document.getElementById('btn-google-login').onclick = () => doGoogleLogin();
         return;
       }
 
@@ -872,6 +921,7 @@
               const taskMatch = rTasks.some(t =>
                 String(t.title || '').toLowerCase().includes(q) ||
                 String(t.description || '').toLowerCase().includes(q) ||
+                String(t.staffNote || '').toLowerCase().includes(q) ||
                 String(t.area || '').toLowerCase().includes(q)
               );
               return roomMatch || taskMatch;
@@ -943,7 +993,8 @@
                       <div class="mt-2 space-y-1 w-full">
                         ${activeTasks.slice(0, 2).map(t => {
                           const dot = t.priority === 'alta' ? 'bg-rose-600' : t.status === 'en_curso' ? 'bg-amber-500' : 'bg-slate-400';
-                          return '<div class="text-[11px] text-slate-700 truncate flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full shrink-0 ' + dot + '"></span><span class="truncate">' + esc(t.title) + '</span></div>';
+                          const noteTag = t.staffNote ? '<span class="text-amber-700 shrink-0" title="Tiene comentario">💬</span>' : '';
+                          return '<div class="text-[11px] text-slate-700 truncate flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full shrink-0 ' + dot + '"></span><span class="truncate">' + esc(t.title) + '</span>' + noteTag + '</div>';
                         }).join('')}
                         ${activeTasks.length > 2 ? '<div class="text-[11px] font-medium text-slate-500">+' + (activeTasks.length - 2) + ' más...</div>' : ''}
                         ${activeTasks.length === 0 ? '<div class="text-[11px] text-slate-400">' + (doneCount > 0 ? 'Todo completado' : 'Pulsa para añadir') + '</div>' : ''}
@@ -1103,7 +1154,7 @@
                 <div class="text-xs font-semibold text-slate-700">Añadir algo pendiente en Hab. ${esc(rm.room)}</div>
                 ${state.quickError ? '<div class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">' + esc(state.quickError) + '</div>' : ''}
                 <div class="flex flex-col sm:flex-row gap-2">
-                  <input name="qtitle" type="text" required maxlength="140" placeholder="Ej.: Cambiar bombilla, revisar grifo, reponer toallas..." class="flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg" />
+                  <input name="qtitle" type="text" required maxlength="140" placeholder="Ej.: Cambiar bombilla, pintar pared, revisar grifo..." class="flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg" />
                   <select name="qarea" class="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg">
                     ${TASK_AREAS.map(a => '<option value="' + esc(a) + '">' + esc(a) + '</option>').join('')}
                   </select>
@@ -1112,6 +1163,7 @@
                   </select>
                   <button type="submit" class="px-3.5 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg whitespace-nowrap">+ Añadir</button>
                 </div>
+                <input name="qnote" type="text" maxlength="400" placeholder="Comentario de estado opcional (ej.: He avisado al pintor)" class="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg" />
                 <div class="flex justify-end">
                   <button type="button" id="btn-room-more-details" class="text-[11px] font-medium text-teal-700 hover:text-teal-900 underline">Añadir con más detalles (turno, fecha, instrucciones)...</button>
                 </div>
@@ -1139,11 +1191,12 @@
                                   ${t.assignedToName ? '<span aria-hidden="true">·</span><span>Para ' + esc(t.assignedToName) + '</span>' : ''}
                                 </div>
                                 ${t.description ? '<p class="text-xs text-slate-600 pt-0.5">' + esc(t.description) + '</p>' : ''}
+                                ${t.staffNote ? '<div class="mt-1 inline-block px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950">Comentario: ' + esc(t.staffNote) + '</div>' : ''}
                               </div>
                             </div>
                             <div class="flex items-center gap-1.5 shrink-0">
                               <button data-toggle-prog="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border ${isInProg ? 'border-amber-300 bg-amber-50 text-amber-800' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}">${isInProg ? 'Pausar' : 'En curso'}</button>
-                              <button data-note-complete="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50">Nota</button>
+                              <button data-note-complete="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border ${t.staffNote ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}">Comentario</button>
                               ${isAdmin ? `
                                 <button data-edit-task="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50">Editar</button>
                                 <button data-delete-task="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border border-rose-200 text-rose-700 hover:bg-rose-50">Eliminar</button>
@@ -1507,7 +1560,11 @@
                 </div>
                 <div>
                   <label class="block font-medium text-slate-700 mb-1">Detalles / instrucciones</label>
-                  <textarea name="description" rows="3" maxlength="800" class="w-full px-3 py-2 border border-slate-200 rounded-lg">${esc(et.description || '')}</textarea>
+                  <textarea name="description" rows="2" maxlength="800" class="w-full px-3 py-2 border border-slate-200 rounded-lg">${esc(et.description || '')}</textarea>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-700 mb-1">Comentario de estado / seguimiento (opcional)</label>
+                  <input name="staffNote" type="text" maxlength="400" value="${esc(et.staffNote || '')}" placeholder="Ej.: He avisado al pintor, esperando respuesta..." class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
                 </div>
               </div>
               <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
@@ -1519,20 +1576,22 @@
       }
 
       if (state.noteModal) {
+        const nmStatus = state.noteModal.status === 'en_curso' ? 'En curso' : state.noteModal.status === 'completada' ? 'Hecha' : 'Pendiente';
         modalHtml += `
           <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
             <form id="note-modal-form" class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
               <div>
-                <h2 class="text-base font-bold text-slate-900">Marcar como hecha con nota</h2>
-                <p class="text-xs text-slate-600 mt-1">${esc(state.noteModal.title)}</p>
+                <h2 class="text-base font-bold text-slate-900">Comentario de seguimiento</h2>
+                <p class="text-xs text-slate-600 mt-1">${esc(state.noteModal.title)} · Estado actual: <strong>${nmStatus}</strong></p>
               </div>
               <div class="text-xs">
-                <label class="block font-medium text-slate-700 mb-1">Nota de cierre (opcional)</label>
-                <textarea name="note" rows="2" maxlength="400" placeholder="Ej.: Bombilla cambiada y comprobada." class="w-full px-3 py-2 border border-slate-200 rounded-lg">${esc(state.noteModal.staffNote || '')}</textarea>
+                <label class="block font-medium text-slate-700 mb-1">Comentario (se guarda sin cambiar el estado)</label>
+                <textarea id="nm-textarea" name="note" rows="3" maxlength="400" placeholder="Ej.: He avisado al pintor, viene el martes..." class="w-full px-3 py-2 border border-slate-200 rounded-lg">${esc(state.noteModal.staffNote || '')}</textarea>
               </div>
-              <div class="flex justify-end gap-2">
-                <button type="button" id="cancel-note-modal" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Confirmar hecha</button>
+              <div class="flex flex-wrap justify-end gap-2">
+                <button type="button" id="cancel-note-modal" class="px-3.5 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                ${state.noteModal.status !== 'completada' ? '<button type="button" id="btn-note-and-done" class="px-3.5 py-2 text-xs font-medium border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-800 rounded-lg">Guardar y marcar hecha</button>' : ''}
+                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar comentario</button>
               </div>
             </form>
           </div>`;
@@ -1793,7 +1852,7 @@
                 completedByUid: '',
                 completedByName: '',
                 completedAtIso: '',
-                staffNote: '',
+                staffNote: String(fd.get('qnote') || '').trim().slice(0, 400),
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp()
               });
@@ -2200,6 +2259,7 @@
           const payload = {
             title: String(fd.get('title') || '').trim().slice(0, 140),
             description: String(fd.get('description') || '').trim().slice(0, 800),
+            staffNote: String(fd.get('staffNote') || '').trim().slice(0, 400),
             area: String(fd.get('area') || 'Habitaciones'),
             floor: String(fd.get('floor') || '').trim().slice(0, 30),
             roomOrZone: String(fd.get('roomOrZone') || '').trim().slice(0, 40),
@@ -2221,7 +2281,6 @@
               completedByUid: '',
               completedByName: '',
               completedAtIso: '',
-              staffNote: '',
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp()
             });
@@ -2234,14 +2293,28 @@
       const nmForm = document.getElementById('note-modal-form');
       if (nmForm && state.noteModal) {
         document.getElementById('cancel-note-modal').onclick = () => { state.noteModal = null; render(); };
+        const btnNoteAndDone = document.getElementById('btn-note-and-done');
+        if (btnNoteAndDone) {
+          btnNoteAndDone.onclick = async () => {
+            const ta = document.getElementById('nm-textarea');
+            const noteVal = ta ? String(ta.value || '').trim().slice(0, 400) : '';
+            await updateDoc(doc(db, 'hotelTasks', state.noteModal.id), {
+              status: 'completada',
+              completedByUid: state.profile.uid,
+              completedByName: state.profile.displayName.slice(0, 80) || 'Personal',
+              completedAtIso: new Date().toISOString().slice(0, 40),
+              staffNote: noteVal,
+              updatedAt: serverTimestamp()
+            });
+            state.noteModal = null;
+            render();
+          };
+        }
         nmForm.onsubmit = async (e) => {
           e.preventDefault();
+          if (state.noteModal.status === 'completada' && !isAdmin) return;
           const fd = new FormData(nmForm);
           await updateDoc(doc(db, 'hotelTasks', state.noteModal.id), {
-            status: 'completada',
-            completedByUid: state.profile.uid,
-            completedByName: state.profile.displayName.slice(0, 80) || 'Personal',
-            completedAtIso: new Date().toISOString().slice(0, 40),
             staffNote: String(fd.get('note') || '').trim().slice(0, 400),
             updatedAt: serverTimestamp()
           });
@@ -2286,9 +2359,10 @@
     }
 
     getRedirectResult(auth).catch((err) => {
-      const f = formatAuthErr(err);
+      const f = formatAuthErr(err, 'google');
       state.authError = f.message;
       state.needsProviderHelp = f.needsProvider;
+      state.needsDomainHelp = f.needsDomain;
       render();
     });
 
