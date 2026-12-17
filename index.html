@@ -1,3 +1,4 @@
+
 <!doctype html>
 <html lang="es">
 <head>
@@ -32,6 +33,8 @@
       getRedirectResult,
       signInWithEmailAndPassword,
       createUserWithEmailAndPassword,
+      updatePassword,
+      deleteUser,
       signOut,
       onAuthStateChanged
     } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
@@ -125,7 +128,9 @@
     }
 
     function normalizeUsername(raw) {
-      return String(raw || '')
+      const base = String(raw || '').trim();
+      const withoutDomain = base.includes('@') ? base.split('@')[0] : base;
+      return withoutDomain
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .toLowerCase()
@@ -448,7 +453,16 @@
         };
       }
       if (code === 'auth/email-already-in-use') {
-        return { message: 'Ese nombre de usuario ya existe. Elige otro distinto.', needsProvider: false, needsDomain: false };
+        return { message: 'Ese nombre de usuario ya existía en Firebase Auth con otra contraseña. Elige otro nombre de usuario o bórralo en Firebase Console → Authentication → Users.', needsProvider: false, needsDomain: false };
+      }
+      if (code === 'auth/weak-password') {
+        return { message: 'La contraseña es demasiado débil para Firebase. Usa al menos 6 caracteres.', needsProvider: false, needsDomain: false };
+      }
+      if (code === 'auth/too-many-requests') {
+        return { message: 'Demasiados intentos fallidos seguidos. Espera unos minutos antes de volver a intentarlo.', needsProvider: false, needsDomain: false };
+      }
+      if (code === 'auth/user-disabled') {
+        return { message: 'Este usuario está deshabilitado en Firebase Authentication.', needsProvider: false, needsDomain: false };
       }
       if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
         return { message: 'Nombre de usuario o contraseña incorrectos.', needsProvider: false, needsDomain: false };
@@ -499,6 +513,7 @@
       copiedCredKey: '',
       editCredModal: null,
       editCredErr: '',
+      showLoginPass: false,
       showCreateStaffPass: false,
       loadingTasks: false,
       search: '',
@@ -581,18 +596,39 @@
 
       try {
         const sSnap = await getDoc(doc(db, 'staffUsers', user.uid));
-        if (sSnap.exists() && sSnap.data().active === true) {
+        if (sSnap.exists()) {
           const d = sSnap.data();
+          if (d.active === true) {
+            return {
+              uid: user.uid,
+              role: 'staff',
+              displayName: String(d.displayName || d.username || 'Personal'),
+              username: String(d.username || ''),
+              department: String(d.department || '')
+            };
+          }
           return {
             uid: user.uid,
-            role: 'staff',
-            displayName: String(d.displayName || d.username || 'Personal'),
-            username: String(d.username || ''),
-            department: String(d.department || '')
+            role: 'unauthorized',
+            displayName: String(d.displayName || d.username || user.email || 'Usuario'),
+            unauthorizedReason: 'El usuario "' + String(d.username || '') + '" está desactivado actualmente por el administrador.'
           };
         }
-      } catch {}
-      return { uid: user.uid, role: 'unauthorized', displayName: user.email || 'Usuario' };
+        return {
+          uid: user.uid,
+          role: 'unauthorized',
+          displayName: user.email || 'Usuario',
+          unauthorizedReason: 'Tu acceso existe pero no figura en la lista de personal autorizado (pudo ser revocado o no terminó de guardarse).'
+        };
+      } catch (err) {
+        const detail = err && err.message ? err.message : String(err);
+        return {
+          uid: user.uid,
+          role: 'unauthorized',
+          displayName: user.email || 'Usuario',
+          unauthorizedReason: 'Error al comprobar tu ficha de personal en la base de datos: ' + detail
+        };
+      }
     }
 
     async function seedDefaultFloorsIfNeeded() {
@@ -709,26 +745,43 @@
       }
     }
 
+    async function runWithSecondaryAuth(fn) {
+      const existingSec = getApps().find(a => a.name === 'staffCreator');
+      const secApp = existingSec || initializeApp(FIREBASE_CONFIG, 'staffCreator');
+      const secAuth = getAuth(secApp);
+      try {
+        return await fn(secAuth);
+      } finally {
+        await signOut(secAuth).catch(() => {});
+        if (!existingSec) await deleteApp(secApp).catch(() => {});
+      }
+    }
+
     async function createStaffAccount(displayName, rawUsername, department, password) {
       const cleanName = String(displayName || '').trim().slice(0, 80);
       const cleanUser = normalizeUsername(rawUsername || displayName);
       if (!cleanName) throw new Error('Introduce un nombre visible.');
       if (cleanUser.length < 3) throw new Error('El usuario debe tener al menos 3 caracteres.');
-      const savedPassword = String(password || '').slice(0, 128);
-      if (savedPassword.length < 6) throw new Error('La contraseña debe tener al menos 6 caracteres.');
+      const savedPassword = String(password || '').trim().slice(0, 128);
+      if (savedPassword.length < 6) throw new Error('La contraseña debe tener al menos 6 caracteres (sin espacios al principio ni al final).');
 
       const email = staffUsernameToEmail(cleanUser);
-      const existingSec = getApps().find(a => a.name === 'staffCreator');
-      const secApp = existingSec || initializeApp(FIREBASE_CONFIG, 'staffCreator');
-      const secAuth = getAuth(secApp);
-      let staffUid = '';
-      try {
-        const cred = await createUserWithEmailAndPassword(secAuth, email, savedPassword);
-        staffUid = cred.user.uid;
-        await signOut(secAuth);
-      } finally {
-        if (!existingSec) await deleteApp(secApp).catch(() => {});
-      }
+      const staffUid = await runWithSecondaryAuth(async (secAuth) => {
+        try {
+          const cred = await createUserWithEmailAndPassword(secAuth, email, savedPassword);
+          return cred.user.uid;
+        } catch (err) {
+          if (err && err.code === 'auth/email-already-in-use') {
+            try {
+              const rec = await signInWithEmailAndPassword(secAuth, email, savedPassword);
+              return rec.user.uid;
+            } catch {
+              throw err;
+            }
+          }
+          throw err;
+        }
+      });
 
       try {
         const batch = writeBatch(db);
@@ -736,7 +789,7 @@
           uid: staffUid,
           username: cleanUser,
           displayName: cleanName,
-          department: String(department || 'Recepción').trim().slice(0, 50),
+          department: String(department || 'Recepción').trim().slice(0, 50) || 'Recepción',
           active: true,
           createdByUid: state.profile.uid,
           createdAt: serverTimestamp(),
@@ -754,7 +807,61 @@
       } catch (err) {
         handleFirestoreError(err, 'create', 'staffUsers/' + staffUid);
       }
-      return cleanUser;
+      return { username: cleanUser, password: savedPassword };
+    }
+
+    async function updateStaffAuthPassword(username, oldPassword, newPassword) {
+      const email = staffUsernameToEmail(username);
+      const cleanNew = String(newPassword || '').trim().slice(0, 128);
+      if (cleanNew.length < 6) throw new Error('La nueva contraseña debe tener al menos 6 caracteres.');
+      return runWithSecondaryAuth(async (secAuth) => {
+        let cred;
+        try {
+          cred = await signInWithEmailAndPassword(secAuth, email, oldPassword);
+        } catch (err) {
+          const trimmedOld = String(oldPassword || '').trim();
+          if (trimmedOld && trimmedOld !== oldPassword) {
+            cred = await signInWithEmailAndPassword(secAuth, email, trimmedOld);
+          } else {
+            throw err;
+          }
+        }
+        await updatePassword(cred.user, cleanNew);
+        return cleanNew;
+      });
+    }
+
+    async function verifyStaffAuthCredentials(username, password) {
+      const email = staffUsernameToEmail(username);
+      return runWithSecondaryAuth(async (secAuth) => {
+        try {
+          await signInWithEmailAndPassword(secAuth, email, password);
+          return password;
+        } catch (err) {
+          const trimmed = String(password || '').trim();
+          if (trimmed && trimmed !== password) {
+            await signInWithEmailAndPassword(secAuth, email, trimmed);
+            return trimmed;
+          }
+          throw err;
+        }
+      });
+    }
+
+    async function deleteStaffAuthAccount(username, password) {
+      const email = staffUsernameToEmail(username);
+      await runWithSecondaryAuth(async (secAuth) => {
+        try {
+          const cred = await signInWithEmailAndPassword(secAuth, email, password);
+          await deleteUser(cred.user);
+        } catch {
+          const trimmed = String(password || '').trim();
+          if (trimmed && trimmed !== password) {
+            const cred = await signInWithEmailAndPassword(secAuth, email, trimmed);
+            await deleteUser(cred.user);
+          }
+        }
+      }).catch(() => {});
     }
 
     function openNewTaskModal(preset) {
@@ -846,11 +953,14 @@
                     <form id="staff-login-form" class="space-y-3">
                       <div>
                         <label class="block text-xs font-medium text-slate-700 mb-1">Nombre de usuario</label>
-                        <input name="uname" type="text" required autocomplete="username" placeholder="ej. lucia.recepcion" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20" />
+                        <input name="uname" type="text" required autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="ej. lucia.recepcion" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20" />
                       </div>
                       <div>
                         <label class="block text-xs font-medium text-slate-700 mb-1">Contraseña</label>
-                        <input name="upass" type="password" required autocomplete="current-password" placeholder="Tu contraseña" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20" />
+                        <div class="relative">
+                          <input id="login-pass-inp" name="upass" type="${state.showLoginPass ? 'text' : 'password'}" required autocomplete="current-password" placeholder="Tu contraseña" class="w-full pl-3 pr-16 py-2 text-sm border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20" />
+                          <button type="button" id="toggle-login-pass" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-medium text-slate-500 hover:text-slate-800">${state.showLoginPass ? 'Ocultar' : 'Ver'}</button>
+                        </div>
                       </div>
                       <button type="submit" class="w-full py-2.5 px-4 bg-teal-700 hover:bg-teal-800 text-white text-sm font-medium rounded-lg">Entrar como personal</button>
                     </form>
@@ -888,6 +998,16 @@
           };
         }
 
+        const tLoginPass = document.getElementById('toggle-login-pass');
+        const loginPassInp = document.getElementById('login-pass-inp');
+        if (tLoginPass && loginPassInp) {
+          tLoginPass.onclick = () => {
+            state.showLoginPass = !state.showLoginPass;
+            loginPassInp.type = state.showLoginPass ? 'text' : 'password';
+            tLoginPass.textContent = state.showLoginPass ? 'Ocultar' : 'Ver';
+          };
+        }
+
         document.getElementById('staff-login-form').onsubmit = async (e) => {
           e.preventDefault();
           state.authError = '';
@@ -898,7 +1018,17 @@
           const p = String(fd.get('upass') || '');
           if (u.length < 3) { state.authError = 'El nombre de usuario debe tener al menos 3 caracteres.'; render(); return; }
           try {
-            await signInWithEmailAndPassword(auth, staffUsernameToEmail(u), p);
+            try {
+              await signInWithEmailAndPassword(auth, staffUsernameToEmail(u), p);
+            } catch (firstErr) {
+              const code = firstErr && firstErr.code ? String(firstErr.code) : '';
+              const trimmedP = p.trim();
+              if ((code === 'auth/invalid-credential' || code === 'auth/wrong-password') && trimmedP.length >= 6 && trimmedP !== p) {
+                await signInWithEmailAndPassword(auth, staffUsernameToEmail(u), trimmedP);
+              } else {
+                throw firstErr;
+              }
+            }
           } catch (err) {
             const f = formatAuthErr(err, 'staff');
             state.authError = f.message;
@@ -916,7 +1046,7 @@
           <div class="min-h-screen flex items-center justify-center p-6">
             <div class="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-center">
               <h1 class="text-lg font-bold text-slate-900">Acceso no autorizado</h1>
-              <p class="text-xs text-slate-600">Esta cuenta no tiene acceso activo como administrador ni como personal autorizado del hotel. Contacta con el administrador (${esc(PRIMARY_ADMIN_EMAIL)}).</p>
+              <p class="text-xs text-slate-600">${esc(state.profile.unauthorizedReason || ('Esta cuenta no tiene acceso activo como administrador ni como personal autorizado del hotel. Contacta con el administrador (' + PRIMARY_ADMIN_EMAIL + ').'))}</p>
               <button id="btn-logout-unauth" class="px-4 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg">Cerrar sesión</button>
             </div>
           </div>`;
@@ -1124,7 +1254,7 @@
                 </div>
                 <div>
                   <label class="block font-medium text-slate-700 mb-1">Usuario de acceso *</label>
-                  <input id="sf-user" name="uname" type="text" required maxlength="32" placeholder="ej. lucia.recepcion" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
+                  <input id="sf-user" name="uname" type="text" required maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="ej. lucia.recepcion" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
                 </div>
                 <div>
                   <label class="block font-medium text-slate-700 mb-1">Departamento</label>
@@ -1712,21 +1842,22 @@
       if (state.editCredModal && isAdmin) {
         const ec = state.editCredModal;
         const curCred = state.staffCredentials[ec.uid];
+        const hasPass = Boolean(curCred && curCred.password);
         modalHtml += `
           <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
             <form id="edit-cred-form" class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
               <div>
-                <h2 class="text-base font-bold text-slate-900 break-words">Guardar contraseña de ${esc(ec.displayName)}</h2>
-                <p class="text-xs text-slate-500 mt-1 break-words">Usuario: <span class="font-mono-tabular font-semibold">${esc(ec.username)}</span>. Este apunte solo es visible para ti como administrador (no cambia la contraseña en Firebase Auth).</p>
+                <h2 class="text-base font-bold text-slate-900 break-words">${hasPass ? 'Cambiar contraseña de ' + esc(ec.displayName) : 'Verificar y guardar contraseña de ' + esc(ec.displayName)}</h2>
+                <p class="text-xs text-slate-500 mt-1 break-words">Usuario: <span class="font-mono-tabular font-semibold">${esc(ec.username)}</span>. ${hasPass ? 'Se actualizará tanto la contraseña real de acceso como tu apunte.' : 'Se comprobará que esa contraseña funciona realmente para entrar.'}</p>
               </div>
               ${state.editCredErr ? '<div class="bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 text-xs text-rose-900">' + esc(state.editCredErr) + '</div>' : ''}
               <div class="text-xs">
-                <label class="block font-medium text-slate-700 mb-1">Contraseña asignada *</label>
-                <input id="ec-pass-input" name="pass" type="text" required minlength="1" maxlength="128" value="${esc((curCred && curCred.password) || '')}" placeholder="Escribe la contraseña que le asignaste" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
+                <label class="block font-medium text-slate-700 mb-1">${hasPass ? 'Nueva contraseña (mín. 6 caracteres) *' : 'Contraseña asignada (mín. 6 caracteres) *'}</label>
+                <input id="ec-pass-input" name="pass" type="text" required minlength="6" maxlength="128" value="${esc((curCred && curCred.password) || '')}" placeholder="Mínimo 6 caracteres" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
               </div>
               <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
                 <button type="button" id="cancel-edit-cred" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar clave</button>
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar contraseña</button>
               </div>
             </form>
           </div>`;
@@ -1888,9 +2019,15 @@
             state.staffFormMsg = '';
             state.staffFormNeedsProvider = false;
             const fd = new FormData(csForm);
+            const targetUser = normalizeUsername(fd.get('uname') || fd.get('dname'));
+            if (state.staffUsers.some(u => u.username === targetUser)) {
+              state.staffFormErr = 'El usuario "' + targetUser + '" ya existe en la lista.';
+              render();
+              return;
+            }
             try {
               const created = await createStaffAccount(fd.get('dname'), fd.get('uname'), fd.get('dept'), String(fd.get('upass') || ''));
-              state.staffFormMsg = 'Usuario "' + created + '" creado. Usuario y contraseña guardados en la lista.';
+              state.staffFormMsg = 'Usuario "' + created.username + '" creado y verificado. Ya puede entrar con ese usuario y la contraseña "' + created.password + '".';
               state.showCreateStaffPass = false;
               csForm.reset();
             } catch (err) {
@@ -2528,26 +2665,49 @@
         editCredForm.onsubmit = async (e) => {
           e.preventDefault();
           const st = state.editCredModal;
-          const cleanPass = String(new FormData(editCredForm).get('pass') || '').trim().slice(0, 128);
-          if (!cleanPass) { state.editCredErr = 'Introduce la contraseña.'; render(); return; }
+          const candidatePass = String(new FormData(editCredForm).get('pass') || '').trim().slice(0, 128);
+          if (candidatePass.length < 6) { state.editCredErr = 'La contraseña debe tener al menos 6 caracteres.'; render(); return; }
           try {
-            const exists = Boolean(state.staffCredentials[st.uid]);
-            if (exists) {
+            const curCred = state.staffCredentials[st.uid];
+            let finalPass = candidatePass;
+            if (curCred && curCred.password) {
+              if (candidatePass !== curCred.password) {
+                try {
+                  finalPass = await updateStaffAuthPassword(st.username, curCred.password, candidatePass);
+                } catch (authErr) {
+                  const f = formatAuthErr(authErr, 'staff');
+                  state.editCredErr = 'No se pudo actualizar la contraseña real (' + f.message + '). Si estaba desincronizada, revoca este usuario y créalo de nuevo.';
+                  render();
+                  return;
+                }
+              }
+            } else {
+              try {
+                finalPass = await verifyStaffAuthCredentials(st.username, candidatePass);
+              } catch (authErr) {
+                const f = formatAuthErr(authErr, 'staff');
+                state.editCredErr = 'Esa contraseña no coincide con la cuenta real de "' + st.username + '" (' + f.message + '). Si la olvidaste, revoca este usuario y créalo de nuevo.';
+                render();
+                return;
+              }
+            }
+            if (curCred) {
               await updateDoc(doc(db, 'staffCredentials', st.uid), {
                 username: st.username,
-                password: cleanPass,
+                password: finalPass,
                 updatedAt: serverTimestamp()
               });
             } else {
               await setDoc(doc(db, 'staffCredentials', st.uid), {
                 uid: st.uid,
                 username: st.username,
-                password: cleanPass,
+                password: finalPass,
                 createdByUid: state.profile.uid,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp()
               });
             }
+            state.staffFormMsg = 'Contraseña de "' + st.username + '" verificada y actualizada.';
             state.editCredModal = null;
             state.editCredErr = '';
             render();
@@ -2562,7 +2722,12 @@
       if (revBtn && state.revokeModal) {
         document.getElementById('cancel-revoke-modal').onclick = () => { state.revokeModal = null; render(); };
         revBtn.onclick = async () => {
-          const uid = state.revokeModal.uid;
+          const st = state.revokeModal;
+          const uid = st.uid;
+          const cred = state.staffCredentials[uid];
+          if (cred && cred.password) {
+            await deleteStaffAuthAccount(st.username, cred.password);
+          }
           const batch = writeBatch(db);
           batch.delete(doc(db, 'staffUsers', uid));
           batch.delete(doc(db, 'staffCredentials', uid));
@@ -2603,4 +2768,3 @@
   </script>
 </body>
 </html>
-
