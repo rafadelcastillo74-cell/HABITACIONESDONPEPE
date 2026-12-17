@@ -10,12 +10,16 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
   <style>
+    html, body { overflow-x: hidden; }
     body { font-family: 'DM Sans', system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; }
     h1, h2, h3, .font-display { font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif; }
     .font-mono-tabular { font-family: 'JetBrains Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+    @media (max-width: 639px) {
+      input, select, textarea { font-size: 16px !important; }
+    }
   </style>
 </head>
-<body class="min-h-screen bg-slate-50 text-slate-900">
+<body class="min-h-screen bg-slate-50 text-slate-900 overflow-x-hidden">
   <div id="app"></div>
 
   <script type="module">
@@ -489,6 +493,13 @@
       tasks: [],
       floors: initialFloorsState(),
       staffUsers: [],
+      staffCredentials: {},
+      staffSearch: '',
+      visiblePasswords: {},
+      copiedCredKey: '',
+      editCredModal: null,
+      editCredErr: '',
+      showCreateStaffPass: false,
       loadingTasks: false,
       search: '',
       floorFilter: 'all',
@@ -524,13 +535,15 @@
       staffFormNeedsProvider: false,
       unsubTasks: null,
       unsubFloors: null,
-      unsubStaff: null
+      unsubStaff: null,
+      unsubCreds: null
     };
 
     function clearSubscriptions() {
       if (state.unsubTasks) { state.unsubTasks(); state.unsubTasks = null; }
       if (state.unsubFloors) { state.unsubFloors(); state.unsubFloors = null; }
       if (state.unsubStaff) { state.unsubStaff(); state.unsubStaff = null; }
+      if (state.unsubCreds) { state.unsubCreds(); state.unsubCreds = null; }
     }
 
     async function resolveProfile(user) {
@@ -661,6 +674,18 @@
           },
           () => {}
         );
+        state.unsubCreds = onSnapshot(
+          query(collection(db, 'staffCredentials'), limit(100)),
+          (snap) => {
+            const map = {};
+            for (const d of snap.docs) {
+              map[d.id] = { uid: d.id, ...d.data() };
+            }
+            state.staffCredentials = map;
+            render();
+          },
+          () => {}
+        );
       }
     }
 
@@ -689,7 +714,8 @@
       const cleanUser = normalizeUsername(rawUsername || displayName);
       if (!cleanName) throw new Error('Introduce un nombre visible.');
       if (cleanUser.length < 3) throw new Error('El usuario debe tener al menos 3 caracteres.');
-      if (password.length < 6) throw new Error('La contraseña debe tener al menos 6 caracteres.');
+      const savedPassword = String(password || '').slice(0, 128);
+      if (savedPassword.length < 6) throw new Error('La contraseña debe tener al menos 6 caracteres.');
 
       const email = staffUsernameToEmail(cleanUser);
       const existingSec = getApps().find(a => a.name === 'staffCreator');
@@ -697,7 +723,7 @@
       const secAuth = getAuth(secApp);
       let staffUid = '';
       try {
-        const cred = await createUserWithEmailAndPassword(secAuth, email, password);
+        const cred = await createUserWithEmailAndPassword(secAuth, email, savedPassword);
         staffUid = cred.user.uid;
         await signOut(secAuth);
       } finally {
@@ -705,7 +731,8 @@
       }
 
       try {
-        await setDoc(doc(db, 'staffUsers', staffUid), {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'staffUsers', staffUid), {
           uid: staffUid,
           username: cleanUser,
           displayName: cleanName,
@@ -715,6 +742,15 @@
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         });
+        batch.set(doc(db, 'staffCredentials', staffUid), {
+          uid: staffUid,
+          username: cleanUser,
+          password: savedPassword,
+          createdByUid: state.profile.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        await batch.commit();
       } catch (err) {
         handleFirestoreError(err, 'create', 'staffUsers/' + staffUid);
       }
@@ -938,7 +974,7 @@
 
           return `
             <section class="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div class="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+              <div class="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div class="flex flex-wrap items-center gap-2 text-xs">
                   <h2 class="text-sm font-bold text-slate-900">${esc(fl.label)}</h2>
                   <span class="text-slate-400" aria-hidden="true">·</span>
@@ -949,10 +985,10 @@
                   </span>
                 </div>
                 ${isAdmin ? `
-                  <div class="flex flex-wrap items-center gap-2">
-                    <button data-add-room-floor="${esc(fl.id)}" class="px-3 py-1.5 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 hover:bg-slate-50">+ Añadir habitación</button>
-                    <button data-edit-floor="${esc(fl.id)}" class="px-3 py-1.5 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 hover:bg-slate-50">Editar planta y habs.</button>
-                    <button data-delete-floor="${esc(fl.id)}" class="px-3 py-1.5 text-xs font-medium border border-rose-200 bg-white rounded-lg text-rose-700 hover:bg-rose-50">Eliminar planta</button>
+                  <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                    <button data-add-room-floor="${esc(fl.id)}" class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 hover:bg-slate-50 text-center">+ Añadir hab.</button>
+                    <button data-edit-floor="${esc(fl.id)}" class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 hover:bg-slate-50 text-center">Editar planta</button>
+                    <button data-delete-floor="${esc(fl.id)}" class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 text-xs font-medium border border-rose-200 bg-white rounded-lg text-rose-700 hover:bg-rose-50 text-center">Eliminar</button>
                   </div>
                 ` : ''}
               </div>
@@ -1017,25 +1053,25 @@
               <div class="p-4 sm:p-5"><div class="text-xs font-medium text-slate-500">Hechas</div><div class="mt-1 text-2xl font-bold font-mono-tabular text-teal-700">${completedCount}</div></div>
             </div>
 
-            <div class="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <button data-floor-filter="all" class="px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap ${state.floorFilter === 'all' ? 'bg-slate-900 border-slate-900 text-white' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}">Todas las plantas</button>
+            <div class="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 space-y-3">
+              <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div class="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 sm:flex-wrap -mx-0.5 px-0.5">
+                  <button data-floor-filter="all" class="px-3 py-2 sm:py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 ${state.floorFilter === 'all' ? 'bg-slate-900 border-slate-900 text-white' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}">Todas las plantas</button>
                   ${state.floors.map(fl => `
-                    <button data-floor-filter="${esc(fl.label)}" class="px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap ${state.floorFilter === fl.label ? 'bg-teal-700 border-teal-700 text-white' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}">${esc(fl.label)}</button>
+                    <button data-floor-filter="${esc(fl.label)}" class="px-3 py-2 sm:py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 ${state.floorFilter === fl.label ? 'bg-teal-700 border-teal-700 text-white' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'}">${esc(fl.label)}</button>
                   `).join('')}
                 </div>
-                <div class="flex flex-wrap items-center gap-2 shrink-0">
-                  <button id="btn-open-pdf" class="px-3.5 py-2 text-xs font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 rounded-lg whitespace-nowrap">Exportar / Compartir PDF</button>
-                  ${isAdmin ? '<button id="btn-add-floor" class="px-3.5 py-2 text-xs font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 rounded-lg whitespace-nowrap">Añadir planta</button>' : ''}
-                  <button id="btn-new-task" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg whitespace-nowrap">+ Nueva tarea en habitación</button>
+                <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto shrink-0">
+                  <button id="btn-open-pdf" class="px-3 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 rounded-lg whitespace-nowrap text-center ${!isAdmin ? 'col-span-2 sm:col-span-1' : ''}">Exportar PDF</button>
+                  ${isAdmin ? '<button id="btn-add-floor" class="px-3 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 rounded-lg whitespace-nowrap text-center">Añadir planta</button>' : ''}
+                  <button id="btn-new-task" class="col-span-2 sm:col-span-1 px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg whitespace-nowrap text-center">+ Nueva tarea en habitación</button>
                 </div>
               </div>
               <div class="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-2 border-t border-slate-100">
                 <input id="search-tasks" type="text" value="${esc(state.search)}" placeholder="Buscar nº o nombre de habitación (ej. 304) o cosa pendiente..." class="flex-1 px-3 py-2 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none" />
-                <div class="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs shrink-0">
-                  <button id="filter-all-rooms" class="px-3 py-1.5 rounded-md font-medium whitespace-nowrap ${!state.onlyWithPending ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Todas las habitaciones</button>
-                  <button id="filter-pending-rooms" class="px-3 py-1.5 rounded-md font-medium whitespace-nowrap ${state.onlyWithPending ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Solo con pendientes (${roomsWithPending})</button>
+                <div class="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs shrink-0">
+                  <button id="filter-all-rooms" class="px-3 py-2 sm:py-1.5 rounded-md font-medium whitespace-nowrap text-center ${!state.onlyWithPending ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Todas</button>
+                  <button id="filter-pending-rooms" class="px-3 py-2 sm:py-1.5 rounded-md font-medium whitespace-nowrap text-center ${state.onlyWithPending ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Con pendientes (${roomsWithPending})</button>
                 </div>
               </div>
             </div>
@@ -1058,6 +1094,15 @@
             `}
           </div>`;
       } else if (state.tab === 'personal' && isAdmin) {
+        const sTerm = state.staffSearch.trim().toLowerCase();
+        const filteredStaff = sTerm
+          ? state.staffUsers.filter(st =>
+              String(st.displayName || '').toLowerCase().includes(sTerm) ||
+              String(st.username || '').toLowerCase().includes(sTerm) ||
+              String(st.department || '').toLowerCase().includes(sTerm)
+            )
+          : state.staffUsers;
+
         mainHtml = `
           <div class="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-6 items-start">
             <section class="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
@@ -1089,34 +1134,70 @@
                 </div>
                 <div>
                   <label class="block font-medium text-slate-700 mb-1">Contraseña (mín. 6 caracteres) *</label>
-                  <input name="upass" type="password" required minlength="6" placeholder="Mínimo 6 caracteres" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                  <div class="relative">
+                    <input id="sf-pass" name="upass" type="${state.showCreateStaffPass ? 'text' : 'password'}" required minlength="6" maxlength="128" placeholder="Mínimo 6 caracteres" class="w-full pl-3 pr-16 py-2 border border-slate-200 rounded-lg" />
+                    <button type="button" id="toggle-create-staff-pass" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-medium text-slate-500 hover:text-slate-800">${state.showCreateStaffPass ? 'Ocultar' : 'Ver'}</button>
+                  </div>
                 </div>
                 <button type="submit" class="w-full py-2.5 px-4 bg-teal-700 hover:bg-teal-800 text-white font-medium rounded-lg">Crear usuario</button>
               </form>
             </section>
             <section class="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div class="px-5 py-4 border-b border-slate-200">
-                <h2 class="text-base font-bold text-slate-900">Personal autorizado (${state.staffUsers.length})</h2>
-                <p class="text-xs text-slate-500">Si desactivas o revocas a una persona, pierde el acceso de inmediato.</p>
+              <div class="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 class="text-base font-bold text-slate-900">Personal autorizado (${state.staffUsers.length})</h2>
+                  <p class="text-xs text-slate-500">Consulta el usuario y la contraseña asignada a cada persona. Solo tú como administrador puedes ver esta sección.</p>
+                </div>
+                ${state.staffUsers.length > 0 ? `<input id="staff-search-input" type="text" value="${esc(state.staffSearch)}" placeholder="Buscar persona o usuario..." class="w-full sm:w-56 px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50/60 focus:bg-white focus:outline-none" />` : ''}
               </div>
-              ${state.staffUsers.length === 0 ? '<div class="p-8 text-center text-xs text-slate-500">Todavía no hay usuarios creados.</div>' : `
+              ${state.staffUsers.length === 0 ? '<div class="p-8 text-center text-xs text-slate-500">Todavía no hay usuarios creados.</div>' : filteredStaff.length === 0 ? '<div class="p-8 text-center text-xs text-slate-500">No hay usuarios que coincidan con esa búsqueda.</div>' : `
                 <div class="divide-y divide-slate-200">
-                  ${state.staffUsers.map(st => `
-                    <div class="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-                      <div class="flex flex-wrap items-center gap-2">
-                        <span class="font-semibold text-sm text-slate-900">${esc(st.displayName)}</span>
-                        <span class="font-mono-tabular text-slate-600">@${esc(st.username)}</span>
-                        <span aria-hidden="true" class="text-slate-300">·</span>
-                        <span class="text-slate-600">${esc(st.department)}</span>
-                        <span aria-hidden="true" class="text-slate-300">·</span>
-                        <span class="${st.active ? 'text-teal-700 font-medium' : 'text-rose-700 font-medium'}">${st.active ? 'Activo' : 'Desactivado'}</span>
+                  ${filteredStaff.map(st => {
+                    const cred = state.staffCredentials[st.uid];
+                    const isVis = Boolean(state.visiblePasswords[st.uid]);
+                    const uKey = 'u:' + st.uid;
+                    const pKey = 'p:' + st.uid;
+                    const bKey = 'b:' + st.uid;
+                    return `
+                    <div class="px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs">
+                      <div class="space-y-2 min-w-0 flex-1">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span class="font-semibold text-sm text-slate-900 break-words">${esc(st.displayName)}</span>
+                          <span aria-hidden="true" class="text-slate-300">·</span>
+                          <span class="text-slate-600">${esc(st.department)}</span>
+                          <span aria-hidden="true" class="text-slate-300">·</span>
+                          <span class="${st.active ? 'text-teal-700 font-medium' : 'text-rose-700 font-medium'}">${st.active ? 'Activo' : 'Desactivado'}</span>
+                        </div>
+                        <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-x-4 gap-y-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2.5">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-slate-500">Usuario:</span>
+                            <span class="font-mono-tabular font-semibold text-slate-900 select-all break-all">${esc(st.username)}</span>
+                            <button type="button" data-copy-cred="${esc(uKey)}" data-copy-val="${esc(st.username)}" class="px-2 py-1 sm:px-1.5 sm:py-0.5 text-[11px] font-medium border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 rounded">${state.copiedCredKey === uKey ? 'Copiado' : 'Copiar'}</button>
+                          </div>
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-slate-500">Contraseña:</span>
+                            ${cred && cred.password ? `
+                              <span class="font-mono-tabular font-semibold text-slate-900 select-all break-all">${isVis ? esc(cred.password) : '••••••••'}</span>
+                              <button type="button" data-toggle-pass="${esc(st.uid)}" class="px-2 py-1 sm:px-1.5 sm:py-0.5 text-[11px] font-medium border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 rounded">${isVis ? 'Ocultar' : 'Ver'}</button>
+                              <button type="button" data-copy-cred="${esc(pKey)}" data-copy-val="${esc(cred.password)}" class="px-2 py-1 sm:px-1.5 sm:py-0.5 text-[11px] font-medium border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 rounded">${state.copiedCredKey === pKey ? 'Copiado' : 'Copiar'}</button>
+                              <button type="button" data-edit-cred="${esc(st.uid)}" class="px-2 py-1 sm:px-1.5 sm:py-0.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 underline">Editar</button>
+                            ` : `
+                              <span class="text-slate-500">Sin guardar (creado antes)</span>
+                              <button type="button" data-edit-cred="${esc(st.uid)}" class="text-[11px] font-medium text-teal-700 hover:text-teal-900 underline">Anotar clave</button>
+                            `}
+                          </div>
+                          ${cred && cred.password ? `
+                            <button type="button" data-copy-both="${esc(bKey)}" data-copy-uid="${esc(st.uid)}" class="w-full sm:w-auto sm:ml-auto px-2.5 py-1.5 sm:py-1 text-[11px] font-medium border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 rounded-md text-center">${state.copiedCredKey === bKey ? 'Acceso copiado' : 'Copiar acceso'}</button>
+                          ` : ''}
+                        </div>
                       </div>
-                      <div class="flex items-center gap-2">
-                        <button data-toggle-staff="${esc(st.uid)}" class="px-3 py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50">${st.active ? 'Desactivar' : 'Reactivar'}</button>
-                        <button data-revoke-staff="${esc(st.uid)}" class="px-3 py-1.5 font-medium border border-rose-200 rounded-lg text-rose-700 hover:bg-rose-50">Revocar</button>
+                      <div class="flex items-center gap-2 w-full sm:w-auto shrink-0">
+                        <button data-toggle-staff="${esc(st.uid)}" class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 text-center">${st.active ? 'Desactivar' : 'Reactivar'}</button>
+                        <button data-revoke-staff="${esc(st.uid)}" class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 font-medium border border-rose-200 rounded-lg text-rose-700 hover:bg-rose-50 text-center">Revocar</button>
                       </div>
                     </div>
-                  `).join('')}
+                  `;
+                  }).join('')}
                 </div>
               `}
             </section>
@@ -1137,39 +1218,39 @@
         const doneList = rTasks.filter(t => t.status === 'completada');
 
         modalHtml += `
-          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
-            <div class="bg-white border border-slate-200 rounded-xl max-w-2xl w-full p-5 sm:p-6 space-y-4 shadow-xl my-auto">
-              <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
-                <div>
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div class="bg-white border border-slate-200 rounded-t-2xl sm:rounded-xl max-w-2xl w-full max-h-[92dvh] sm:max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+              <div class="px-4 sm:px-6 py-3.5 sm:py-4 flex items-start justify-between gap-3 border-b border-slate-100 shrink-0">
+                <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-2">
-                    <h2 class="text-lg font-bold text-slate-900">Habitación <span class="font-mono-tabular">${esc(rm.room)}</span> · ${esc(rm.floor.label)}</h2>
-                    ${isAdmin ? '<button id="btn-rename-room" class="px-2 py-1 text-[11px] font-medium border border-slate-200 rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-50">Cambiar nombre</button>' : ''}
+                    <h2 class="text-base sm:text-lg font-bold text-slate-900 break-words">Habitación <span class="font-mono-tabular">${esc(rm.room)}</span> · ${esc(rm.floor.label)}</h2>
+                    ${isAdmin ? '<button id="btn-rename-room" class="px-2.5 py-1 text-[11px] font-medium border border-slate-200 rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-50">Cambiar nombre</button>' : ''}
                   </div>
                   <p class="text-xs text-slate-500 mt-0.5">${pendingList.length} ${pendingList.length === 1 ? 'pendiente' : 'pendientes'} · ${doneList.length} ${doneList.length === 1 ? 'hecha' : 'hechas'}</p>
                 </div>
-                <button id="close-room-modal" class="px-2 py-1 text-xs text-slate-500 hover:text-slate-800">Cerrar</button>
+                <button id="close-room-modal" class="px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 shrink-0">Cerrar</button>
               </div>
 
-              <form id="quick-room-form" class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5">
-                <div class="text-xs font-semibold text-slate-700">Añadir algo pendiente en Hab. ${esc(rm.room)}</div>
-                ${state.quickError ? '<div class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">' + esc(state.quickError) + '</div>' : ''}
-                <div class="flex flex-col sm:flex-row gap-2">
-                  <input name="qtitle" type="text" required maxlength="140" placeholder="Ej.: Cambiar bombilla, pintar pared, revisar grifo..." class="flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg" />
-                  <select name="qarea" class="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg">
-                    ${TASK_AREAS.map(a => '<option value="' + esc(a) + '">' + esc(a) + '</option>').join('')}
-                  </select>
-                  <select name="qprio" class="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg">
-                    ${TASK_PRIORITIES.map(p => '<option value="' + p.value + '" ' + (p.value === 'media' ? 'selected' : '') + '>' + p.label + '</option>').join('')}
-                  </select>
-                  <button type="submit" class="px-3.5 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg whitespace-nowrap">+ Añadir</button>
-                </div>
-                <input name="qnote" type="text" maxlength="400" placeholder="Comentario de estado opcional (ej.: He avisado al pintor)" class="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg" />
-                <div class="flex justify-end">
-                  <button type="button" id="btn-room-more-details" class="text-[11px] font-medium text-teal-700 hover:text-teal-900 underline">Añadir con más detalles (turno, fecha, instrucciones)...</button>
-                </div>
-              </form>
+              <div class="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-4 space-y-4">
+                <form id="quick-room-form" class="bg-slate-50 border border-slate-200 rounded-xl p-3 sm:p-3.5 space-y-2.5">
+                  <div class="text-xs font-semibold text-slate-700">Añadir algo pendiente en Hab. ${esc(rm.room)}</div>
+                  ${state.quickError ? '<div class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">' + esc(state.quickError) + '</div>' : ''}
+                  <div class="grid grid-cols-2 sm:flex sm:flex-row gap-2">
+                    <input name="qtitle" type="text" required maxlength="140" placeholder="Ej.: Cambiar bombilla, pintar pared..." class="col-span-2 sm:flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg" />
+                    <select name="qarea" class="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg min-w-0">
+                      ${TASK_AREAS.map(a => '<option value="' + esc(a) + '">' + esc(a) + '</option>').join('')}
+                    </select>
+                    <select name="qprio" class="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg min-w-0">
+                      ${TASK_PRIORITIES.map(p => '<option value="' + p.value + '" ' + (p.value === 'media' ? 'selected' : '') + '>' + p.label + '</option>').join('')}
+                    </select>
+                    <button type="submit" class="col-span-2 sm:col-span-1 px-3.5 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg whitespace-nowrap">+ Añadir</button>
+                  </div>
+                  <input name="qnote" type="text" maxlength="400" placeholder="Comentario de estado opcional (ej.: He avisado al pintor)" class="w-full px-3 py-2 sm:py-1.5 text-xs bg-white border border-slate-200 rounded-lg" />
+                  <div class="flex justify-end">
+                    <button type="button" id="btn-room-more-details" class="text-[11px] font-medium text-teal-700 hover:text-teal-900 underline">Añadir con más detalles (turno, fecha, instrucciones)...</button>
+                  </div>
+                </form>
 
-              <div class="space-y-4 max-h-[52vh] overflow-y-auto pr-1">
                 <div class="space-y-2">
                   <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Pendiente por hacer (${pendingList.length})</h3>
                   ${pendingList.length === 0 ? '<div class="py-5 px-4 bg-slate-50 border border-slate-200 rounded-lg text-center text-xs text-slate-500">No queda nada pendiente en la habitación ' + esc(rm.room) + '.</div>' : `
@@ -1178,11 +1259,11 @@
                         const isInProg = t.status === 'en_curso';
                         const pCls = t.priority === 'alta' ? 'text-rose-700 font-semibold' : t.priority === 'media' ? 'text-amber-700 font-medium' : 'text-slate-500';
                         return `
-                          <div class="p-3.5 bg-white flex items-start justify-between gap-3 hover:bg-slate-50/60">
+                          <div class="p-3 sm:p-3.5 bg-white flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 sm:gap-3 hover:bg-slate-50/60">
                             <div class="flex items-start gap-3 min-w-0 flex-1">
-                              <button data-direct-check="${esc(t.id)}" title="Marcar como hecha" class="mt-0.5 w-5 h-5 rounded border-2 border-slate-300 hover:border-teal-700 hover:bg-teal-50 shrink-0"></button>
-                              <div class="min-w-0 space-y-0.5">
-                                <div class="text-sm font-semibold text-slate-900">${esc(t.title)}</div>
+                              <button data-direct-check="${esc(t.id)}" title="Marcar como hecha" class="mt-0.5 w-6 h-6 sm:w-5 sm:h-5 rounded border-2 border-slate-300 hover:border-teal-700 hover:bg-teal-50 shrink-0"></button>
+                              <div class="min-w-0 flex-1 space-y-0.5">
+                                <div class="text-sm font-semibold text-slate-900 break-words">${esc(t.title)}</div>
                                 <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
                                   <span>${esc(t.area)}</span>
                                   <span aria-hidden="true">·</span>
@@ -1190,16 +1271,16 @@
                                   ${isInProg ? '<span aria-hidden="true">·</span><span class="text-amber-700 font-medium">En curso</span>' : ''}
                                   ${t.assignedToName ? '<span aria-hidden="true">·</span><span>Para ' + esc(t.assignedToName) + '</span>' : ''}
                                 </div>
-                                ${t.description ? '<p class="text-xs text-slate-600 pt-0.5">' + esc(t.description) + '</p>' : ''}
-                                ${t.staffNote ? '<div class="mt-1 inline-block px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950">Comentario: ' + esc(t.staffNote) + '</div>' : ''}
+                                ${t.description ? '<p class="text-xs text-slate-600 pt-0.5 break-words">' + esc(t.description) + '</p>' : ''}
+                                ${t.staffNote ? '<div class="mt-1 inline-block max-w-full px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 break-words">Comentario: ' + esc(t.staffNote) + '</div>' : ''}
                               </div>
                             </div>
-                            <div class="flex items-center gap-1.5 shrink-0">
-                              <button data-toggle-prog="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border ${isInProg ? 'border-amber-300 bg-amber-50 text-amber-800' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}">${isInProg ? 'Pausar' : 'En curso'}</button>
-                              <button data-note-complete="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border ${t.staffNote ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}">Comentario</button>
+                            <div class="flex flex-wrap items-center gap-1.5 pl-9 sm:pl-0 shrink-0">
+                              <button data-toggle-prog="${esc(t.id)}" class="px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-medium rounded-md border ${isInProg ? 'border-amber-300 bg-amber-50 text-amber-800' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}">${isInProg ? 'Pausar' : 'En curso'}</button>
+                              <button data-note-complete="${esc(t.id)}" class="px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-medium rounded-md border ${t.staffNote ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}">Comentario</button>
                               ${isAdmin ? `
-                                <button data-edit-task="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50">Editar</button>
-                                <button data-delete-task="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium rounded-md border border-rose-200 text-rose-700 hover:bg-rose-50">Eliminar</button>
+                                <button data-edit-task="${esc(t.id)}" class="px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50">Editar</button>
+                                <button data-delete-task="${esc(t.id)}" class="px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-medium rounded-md border border-rose-200 text-rose-700 hover:bg-rose-50">Eliminar</button>
                               ` : ''}
                             </div>
                           </div>`;
@@ -1216,16 +1297,16 @@
                     </div>
                     <div class="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-slate-50/60">
                       ${doneList.map(t => `
-                        <div class="p-3 flex items-start justify-between gap-3">
-                          <div class="min-w-0 space-y-0.5">
-                            <div class="text-xs font-medium line-through text-slate-500">${esc(t.title)}</div>
+                        <div class="p-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 sm:gap-3">
+                          <div class="min-w-0 flex-1 space-y-0.5">
+                            <div class="text-xs font-medium line-through text-slate-500 break-words">${esc(t.title)}</div>
                             <div class="text-[11px] text-teal-800">Hecha por ${esc(t.completedByName)} (${esc(formatCompletedLabel(t.completedAtIso))})</div>
-                            ${t.staffNote ? '<div class="text-[11px] text-slate-600">Nota: ' + esc(t.staffNote) + '</div>' : ''}
+                            ${t.staffNote ? '<div class="text-[11px] text-slate-600 break-words">Nota: ' + esc(t.staffNote) + '</div>' : ''}
                           </div>
                           ${isAdmin ? `
-                            <div class="flex items-center gap-1.5 shrink-0">
-                              <button data-direct-check="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium border border-slate-200 bg-white rounded-md text-slate-700 hover:bg-slate-50">Reabrir</button>
-                              <button data-delete-task="${esc(t.id)}" class="px-2 py-1 text-[11px] font-medium border border-rose-200 bg-white rounded-md text-rose-700 hover:bg-rose-50">Eliminar</button>
+                            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <button data-direct-check="${esc(t.id)}" class="px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-medium border border-slate-200 bg-white rounded-md text-slate-700 hover:bg-slate-50">Reabrir</button>
+                              <button data-delete-task="${esc(t.id)}" class="px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-medium border border-rose-200 bg-white rounded-md text-rose-700 hover:bg-rose-50">Eliminar</button>
                             </div>
                           ` : ''}
                         </div>
@@ -1235,14 +1316,14 @@
                 ` : ''}
               </div>
 
-              <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <div class="px-4 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-t border-slate-100 bg-slate-50/70 shrink-0">
                 ${isAdmin ? `
-                  <div class="flex flex-wrap items-center gap-2">
-                    <button id="btn-delete-room" class="px-3 py-2 text-xs font-medium border border-rose-200 text-rose-700 rounded-lg hover:bg-rose-50">Eliminar habitación</button>
-                    ${rTasks.length > 0 ? '<button id="btn-clear-all-room" class="px-3 py-2 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50">Vaciar tareas (' + rTasks.length + ')</button>' : ''}
+                  <div class="grid grid-cols-2 sm:flex items-center gap-2">
+                    <button id="btn-delete-room" class="px-3 py-2 text-xs font-medium border border-rose-200 bg-white text-rose-700 rounded-lg hover:bg-rose-50 text-center ${rTasks.length === 0 ? 'col-span-2 sm:col-span-1' : ''}">Eliminar habitación</button>
+                    ${rTasks.length > 0 ? '<button id="btn-clear-all-room" class="px-3 py-2 text-xs font-medium border border-slate-200 bg-white text-slate-700 rounded-lg hover:bg-slate-50 text-center">Vaciar tareas (' + rTasks.length + ')</button>' : ''}
                   </div>
                 ` : '<span></span>'}
-                <button id="footer-close-room" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50">Cerrar</button>
+                <button id="footer-close-room" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 hover:bg-slate-50">Cerrar</button>
               </div>
             </div>
           </div>`;
@@ -1250,20 +1331,20 @@
 
       if (state.addRoomFloor && isAdmin) {
         modalHtml += `
-          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-            <form id="add-room-form" class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
-              <div class="flex items-center justify-between border-b border-slate-100 pb-3">
-                <h2 class="text-base font-bold text-slate-900">Añadir habitación · ${esc(state.addRoomFloor.label)}</h2>
-                <button type="button" id="close-add-room" class="px-2 py-1 text-xs text-slate-500">Cerrar</button>
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <form id="add-room-form" class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
+              <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                <h2 class="text-base font-bold text-slate-900 break-words">Añadir habitación · ${esc(state.addRoomFloor.label)}</h2>
+                <button type="button" id="close-add-room" class="px-2 py-1 text-xs text-slate-500 shrink-0">Cerrar</button>
               </div>
               ${state.addRoomError ? '<div class="bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 text-xs text-rose-800">' + esc(state.addRoomError) + '</div>' : ''}
               <div class="space-y-2 text-xs">
                 <label class="block font-medium text-slate-700">Número o nombre de habitación (o varias separadas por comas)</label>
                 <input name="newRooms" type="text" required placeholder="Ej.: 216, Suite 220 o 216-218" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
               </div>
-              <div class="flex justify-end gap-2">
-                <button type="button" id="cancel-add-room" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Añadir</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button type="button" id="cancel-add-room" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Añadir</button>
               </div>
             </form>
           </div>`;
@@ -1272,11 +1353,11 @@
       if (state.renameRoomTarget && isAdmin) {
         const rr = state.renameRoomTarget;
         modalHtml += `
-          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-            <form id="rename-room-form" class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
-              <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <form id="rename-room-form" class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
+              <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h2 class="text-base font-bold text-slate-900">Cambiar nombre de habitación</h2>
-                <button type="button" id="close-rename-room" class="px-2 py-1 text-xs text-slate-500">Cerrar</button>
+                <button type="button" id="close-rename-room" class="px-2 py-1 text-xs text-slate-500 shrink-0">Cerrar</button>
               </div>
               ${state.renameRoomError ? '<div class="bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 text-xs text-rose-800">' + esc(state.renameRoomError) + '</div>' : ''}
               <div class="space-y-2 text-xs">
@@ -1284,9 +1365,9 @@
                 <input name="newRoomName" type="text" required maxlength="20" value="${esc(rr.oldRoom)}" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
                 <p class="text-[11px] text-slate-500">Las tareas de esta habitación se actualizarán automáticamente con el nuevo nombre.</p>
               </div>
-              <div class="flex justify-end gap-2">
-                <button type="button" id="cancel-rename-room" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar nombre</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button type="button" id="cancel-rename-room" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar nombre</button>
               </div>
             </form>
           </div>`;
@@ -1296,21 +1377,21 @@
         const dr = state.deleteRoomTarget;
         const drTasks = state.tasks.filter(t => taskMatchesRoom(t, dr.room, dr.floor.label));
         modalHtml += `
-          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <div class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
               <div class="space-y-1">
-                <h2 class="text-base font-bold text-slate-900">Eliminar habitación ${esc(dr.room)}</h2>
+                <h2 class="text-base font-bold text-slate-900 break-words">Eliminar habitación ${esc(dr.room)}</h2>
                 <p class="text-xs text-slate-600">Se quitará la habitación <span class="font-mono-tabular font-semibold">${esc(dr.room)}</span> de <strong>${esc(dr.floor.label)}</strong>.</p>
               </div>
               ${drTasks.length > 0 ? `
                 <label class="flex items-start gap-2.5 p-3 bg-rose-50/70 border border-rose-200 rounded-lg text-xs text-rose-900 cursor-pointer">
-                  <input id="del-room-tasks-chk" type="checkbox" ${state.deleteRoomTasksAlso ? 'checked' : ''} class="mt-0.5" />
+                  <input id="del-room-tasks-chk" type="checkbox" ${state.deleteRoomTasksAlso ? 'checked' : ''} class="mt-0.5 shrink-0" />
                   <span>Eliminar también las <strong>${drTasks.length}</strong> tareas registradas en esta habitación.</span>
                 </label>
               ` : ''}
-              <div class="flex justify-end gap-2">
-                <button id="cancel-delete-room" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button id="confirm-delete-room" class="px-4 py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar habitación</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button id="cancel-delete-room" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button id="confirm-delete-room" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar habitación</button>
               </div>
             </div>
           </div>`;
@@ -1331,66 +1412,68 @@
         }
 
         modalHtml += `
-          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
-            <div class="bg-white border border-slate-200 rounded-xl max-w-3xl w-full p-5 sm:p-6 space-y-4 shadow-xl my-auto">
-              <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
-                <div>
-                  <h2 class="text-lg font-bold text-slate-900">Exportar y compartir habitaciones en PDF</h2>
-                  <p class="text-xs text-slate-500 mt-0.5">Elige exactamente qué habitaciones incluir y qué estados mostrar en el documento.</p>
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div class="bg-white border border-slate-200 rounded-t-2xl sm:rounded-xl max-w-3xl w-full max-h-[92dvh] sm:max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+              <div class="px-4 sm:px-6 py-3.5 sm:py-4 flex items-start justify-between gap-3 border-b border-slate-100 shrink-0">
+                <div class="min-w-0">
+                  <h2 class="text-base sm:text-lg font-bold text-slate-900">Exportar y compartir en PDF</h2>
+                  <p class="text-xs text-slate-500 mt-0.5">Elige qué habitaciones incluir y qué estados mostrar.</p>
                 </div>
-                <button id="close-pdf-modal" class="px-2 py-1 text-xs text-slate-500 hover:text-slate-800">Cerrar</button>
+                <button id="close-pdf-modal" class="px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 shrink-0">Cerrar</button>
               </div>
-              ${state.pdfFeedback ? '<div class="bg-teal-50 border border-teal-200 rounded-lg px-3.5 py-2.5 text-xs text-teal-900">' + esc(state.pdfFeedback) + '</div>' : ''}
-              <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3 text-xs">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="font-semibold text-slate-700">Selección rápida de habitaciones:</span>
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <button data-pdf-preset="with_pending" class="px-2.5 py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-700">Con pendientes</button>
-                    <button data-pdf-preset="with_tasks" class="px-2.5 py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-700">Con tareas</button>
-                    <button data-pdf-preset="all" class="px-2.5 py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-700">Todas</button>
-                    <button data-pdf-preset="none" class="px-2.5 py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-500">Ninguna</button>
+              <div class="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-4 space-y-4">
+                ${state.pdfFeedback ? '<div class="bg-teal-50 border border-teal-200 rounded-lg px-3.5 py-2.5 text-xs text-teal-900">' + esc(state.pdfFeedback) + '</div>' : ''}
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 sm:p-3.5 space-y-3 text-xs">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-semibold text-slate-700">Selección rápida de habitaciones:</span>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button data-pdf-preset="with_pending" class="px-2.5 py-1.5 sm:py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-700">Con pendientes</button>
+                      <button data-pdf-preset="with_tasks" class="px-2.5 py-1.5 sm:py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-700">Con tareas</button>
+                      <button data-pdf-preset="all" class="px-2.5 py-1.5 sm:py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-700">Todas</button>
+                      <button data-pdf-preset="none" class="px-2.5 py-1.5 sm:py-1 bg-white border border-slate-200 rounded-md hover:bg-slate-100 font-medium text-slate-500">Ninguna</button>
+                    </div>
+                  </div>
+                  <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-x-5 gap-y-2 pt-2 border-t border-slate-200/80">
+                    <label class="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer"><input id="pdf-inc-pend" type="checkbox" ${state.pdfIncludePending ? 'checked' : ''} /> Pendientes</label>
+                    <label class="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer"><input id="pdf-inc-prog" type="checkbox" ${state.pdfIncludeInProgress ? 'checked' : ''} /> En curso</label>
+                    <label class="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer"><input id="pdf-inc-done" type="checkbox" ${state.pdfIncludeCompleted ? 'checked' : ''} /> Ya hechas</label>
+                    <label class="col-span-2 sm:col-span-1 inline-flex items-center gap-2 text-slate-600 cursor-pointer"><input id="pdf-only-tasks" type="checkbox" ${state.pdfOnlyWithTasks ? 'checked' : ''} /> Ocultar vacías</label>
                   </div>
                 </div>
-                <div class="flex flex-wrap items-center gap-x-5 gap-y-2 pt-2 border-t border-slate-200/80">
-                  <label class="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer"><input id="pdf-inc-pend" type="checkbox" ${state.pdfIncludePending ? 'checked' : ''} /> Pendientes</label>
-                  <label class="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer"><input id="pdf-inc-prog" type="checkbox" ${state.pdfIncludeInProgress ? 'checked' : ''} /> En curso</label>
-                  <label class="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer"><input id="pdf-inc-done" type="checkbox" ${state.pdfIncludeCompleted ? 'checked' : ''} /> Ya hechas</label>
-                  <label class="inline-flex items-center gap-2 text-slate-600 cursor-pointer"><input id="pdf-only-tasks" type="checkbox" ${state.pdfOnlyWithTasks ? 'checked' : ''} /> Ocultar habitaciones vacías</label>
+                <div class="space-y-3">
+                  ${state.floors.map(fl => {
+                    const rooms = fl.rooms || [];
+                    const selInFl = rooms.filter(r => state.pdfSelectedRooms.has(roomSelKey(fl.id, r))).length;
+                    const allSel = rooms.length > 0 && selInFl === rooms.length;
+                    return `
+                      <div class="border border-slate-200 rounded-xl overflow-hidden">
+                        <div class="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs">
+                          <span class="font-bold text-slate-800">${esc(fl.label)} (${selInFl}/${rooms.length})</span>
+                          <button data-pdf-floor="${esc(fl.id)}" class="text-teal-700 hover:underline font-medium shrink-0">${allSel ? 'Desmarcar planta' : 'Marcar toda'}</button>
+                        </div>
+                        <div class="p-3 grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2">
+                          ${rooms.map(r => {
+                            const checked = state.pdfSelectedRooms.has(roomSelKey(fl.id, r));
+                            const rt = state.tasks.filter(t => taskMatchesRoom(t, r, fl.label));
+                            const act = rt.filter(t => t.status !== 'completada').length;
+                            const done = rt.filter(t => t.status === 'completada').length;
+                            return `
+                              <button data-pdf-room-fl="${esc(fl.id)}" data-pdf-room-num="${esc(r)}" class="px-2 py-2 sm:py-1.5 rounded-lg border text-left ${checked ? 'border-teal-700 bg-teal-50 text-teal-950' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}">
+                                <div class="flex items-center justify-between gap-1 text-xs font-bold font-mono-tabular"><span class="truncate">${esc(r)}</span>${checked ? '<span class="text-teal-700 shrink-0">✓</span>' : ''}</div>
+                                <div class="text-[10px] font-mono-tabular opacity-80 truncate">${act}p · ${done}h</div>
+                              </button>`;
+                          }).join('')}
+                        </div>
+                      </div>`;
+                  }).join('')}
                 </div>
               </div>
-              <div class="space-y-3 max-h-[44vh] overflow-y-auto pr-1">
-                ${state.floors.map(fl => {
-                  const rooms = fl.rooms || [];
-                  const selInFl = rooms.filter(r => state.pdfSelectedRooms.has(roomSelKey(fl.id, r))).length;
-                  const allSel = rooms.length > 0 && selInFl === rooms.length;
-                  return `
-                    <div class="border border-slate-200 rounded-xl overflow-hidden">
-                      <div class="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-xs">
-                        <span class="font-bold text-slate-800">${esc(fl.label)} (${selInFl}/${rooms.length})</span>
-                        <button data-pdf-floor="${esc(fl.id)}" class="text-teal-700 hover:underline font-medium">${allSel ? 'Desmarcar planta' : 'Marcar toda la planta'}</button>
-                      </div>
-                      <div class="p-3 grid grid-cols-3 sm:grid-cols-5 md:grid-cols-8 gap-2">
-                        ${rooms.map(r => {
-                          const checked = state.pdfSelectedRooms.has(roomSelKey(fl.id, r));
-                          const rt = state.tasks.filter(t => taskMatchesRoom(t, r, fl.label));
-                          const act = rt.filter(t => t.status !== 'completada').length;
-                          const done = rt.filter(t => t.status === 'completada').length;
-                          return `
-                            <button data-pdf-room-fl="${esc(fl.id)}" data-pdf-room-num="${esc(r)}" class="px-2 py-1.5 rounded-lg border text-left ${checked ? 'border-teal-700 bg-teal-50 text-teal-950' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}">
-                              <div class="flex items-center justify-between gap-1 text-xs font-bold font-mono-tabular"><span class="truncate">${esc(r)}</span>${checked ? '<span class="text-teal-700 shrink-0">✓</span>' : ''}</div>
-                              <div class="text-[10px] font-mono-tabular opacity-80 truncate">${act}p · ${done}h</div>
-                            </button>`;
-                        }).join('')}
-                      </div>
-                    </div>`;
-                }).join('')}
-              </div>
-              <div class="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
+              <div class="px-4 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-t border-slate-100 bg-slate-50/70 shrink-0">
                 <div class="text-xs text-slate-600"><strong>${rCount}</strong> habitaciones · ${pCount} pend. · ${ipCount} en curso · ${cCount} hechas</div>
-                <div class="flex flex-wrap items-center gap-2">
-                  <button id="cancel-pdf-modal" class="px-3.5 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50">Cerrar</button>
-                  <button id="btn-download-pdf" class="px-4 py-2 text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white rounded-lg">Descargar PDF</button>
-                  <button id="btn-share-pdf" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Compartir PDF</button>
+                <div class="flex flex-col-reverse sm:flex-row sm:items-center gap-2">
+                  <button id="cancel-pdf-modal" class="w-full sm:w-auto px-3.5 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 hover:bg-slate-50">Cerrar</button>
+                  <button id="btn-download-pdf" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white rounded-lg">Descargar PDF</button>
+                  <button id="btn-share-pdf" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Compartir PDF</button>
                 </div>
               </div>
             </div>
@@ -1399,15 +1482,15 @@
 
       if (state.addFloorModal && isAdmin) {
         modalHtml += `
-          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-            <form id="add-floor-form" class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
-              <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <form id="add-floor-form" class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
+              <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h2 class="text-base font-bold text-slate-900">Añadir nueva planta</h2>
-                <button type="button" id="close-add-floor" class="px-2 py-1 text-xs text-slate-500">Cerrar</button>
+                <button type="button" id="close-add-floor" class="px-2 py-1 text-xs text-slate-500 shrink-0">Cerrar</button>
               </div>
               ${state.addFloorError ? '<div class="bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 text-xs text-rose-800">' + esc(state.addFloorError) + '</div>' : ''}
               <div class="space-y-3 text-xs">
-                <div class="grid grid-cols-2 gap-3">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label class="block font-medium text-slate-700 mb-1">Nº de planta *</label>
                     <input id="af-num" name="fnum" type="number" min="0" max="50" required value="6" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
@@ -1422,9 +1505,9 @@
                   <textarea name="frooms" rows="3" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular">601-615</textarea>
                 </div>
               </div>
-              <div class="flex justify-end gap-2">
-                <button type="button" id="cancel-add-floor" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Crear planta</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button type="button" id="cancel-add-floor" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Crear planta</button>
               </div>
             </form>
           </div>`;
@@ -1434,21 +1517,21 @@
         const df = state.deleteFloorModal;
         const flTasks = state.tasks.filter(t => t.floor === df.label || (df.rooms || []).some(r => taskMatchesRoom(t, r, df.label)));
         modalHtml += `
-          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <div class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
               <div class="space-y-1">
-                <h2 class="text-base font-bold text-slate-900">Eliminar ${esc(df.label)}</h2>
+                <h2 class="text-base font-bold text-slate-900 break-words">Eliminar ${esc(df.label)}</h2>
                 <p class="text-xs text-slate-600">Se eliminará esta planta y su cuadrícula de habitaciones. Solo tú como administrador puedes hacerlo.</p>
               </div>
               ${flTasks.length > 0 ? `
                 <label class="flex items-start gap-2.5 p-3 bg-rose-50/70 border border-rose-200 rounded-lg text-xs text-rose-900 cursor-pointer">
-                  <input id="del-floor-tasks-chk" type="checkbox" ${state.deleteFloorTasksAlso ? 'checked' : ''} class="mt-0.5" />
+                  <input id="del-floor-tasks-chk" type="checkbox" ${state.deleteFloorTasksAlso ? 'checked' : ''} class="mt-0.5 shrink-0" />
                   <span>Eliminar también las <strong>${flTasks.length}</strong> tareas registradas en esta planta.</span>
                 </label>
               ` : ''}
-              <div class="flex justify-end gap-2">
-                <button id="cancel-delete-floor" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button id="confirm-delete-floor" class="px-4 py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar planta</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button id="cancel-delete-floor" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button id="confirm-delete-floor" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar planta</button>
               </div>
             </div>
           </div>`;
@@ -1457,16 +1540,16 @@
       if (state.editFloorModal && isAdmin) {
         const ef = state.editFloorModal;
         modalHtml += `
-          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-            <form id="edit-floor-form" class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
-              <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <form id="edit-floor-form" class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
+              <div class="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h2 class="text-base font-bold text-slate-900">Editar planta y habitaciones</h2>
-                <button type="button" id="close-floor-modal" class="px-2 py-1 text-xs text-slate-500">Cerrar</button>
+                <button type="button" id="close-floor-modal" class="px-2 py-1 text-xs text-slate-500 shrink-0">Cerrar</button>
               </div>
               ${state.floorError ? '<div class="bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 text-xs text-rose-800">' + esc(state.floorError) + '</div>' : ''}
               <div class="space-y-3 text-xs">
-                <div class="grid grid-cols-3 gap-3">
-                  <div class="col-span-2">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div class="sm:col-span-2">
                     <label class="block font-medium text-slate-700 mb-1">Nombre de la planta *</label>
                     <input name="floorLabel" type="text" required maxlength="30" value="${esc(ef.label)}" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
                   </div>
@@ -1481,9 +1564,9 @@
                   <p class="text-[11px] text-slate-500 mt-1">Ejemplo: 201-220 o 201, 202, Suite 210 (máximo 60 por planta).</p>
                 </div>
               </div>
-              <div class="flex justify-end gap-2">
-                <button type="button" id="cancel-floor-modal" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar cambios</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button type="button" id="cancel-floor-modal" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar cambios</button>
               </div>
             </form>
           </div>`;
@@ -1497,13 +1580,13 @@
         const roomOptions = (selectedFloorObj && selectedFloorObj.rooms) || [];
 
         modalHtml += `
-          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
-            <form id="task-modal-form" class="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-5 sm:p-6 space-y-4 shadow-xl my-auto">
-              <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div class="fixed inset-0 z-50 bg-slate-900/50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <form id="task-modal-form" class="bg-white border border-slate-200 rounded-t-2xl sm:rounded-xl max-w-lg w-full max-h-[92dvh] sm:max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+              <div class="px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between gap-2 border-b border-slate-100 shrink-0">
                 <h2 class="text-base font-bold text-slate-900">${isEdit ? 'Editar tarea de habitación' : 'Nueva tarea en habitación'}</h2>
-                <button type="button" id="close-task-modal" class="px-2 py-1 text-xs text-slate-500 hover:text-slate-800">Cerrar</button>
+                <button type="button" id="close-task-modal" class="px-2 py-1 text-xs text-slate-500 hover:text-slate-800 shrink-0">Cerrar</button>
               </div>
-              <div class="space-y-3 text-xs">
+              <div class="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-4 space-y-3 text-xs">
                 <div>
                   <label class="block font-medium text-slate-700 mb-1">¿Qué hay que hacer? *</label>
                   <input name="title" type="text" required maxlength="140" value="${esc(et.title || '')}" placeholder="Ej.: Cambiar bombilla baño o revisar aire acondicionado" class="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg" />
@@ -1567,9 +1650,9 @@
                   <input name="staffNote" type="text" maxlength="400" value="${esc(et.staffNote || '')}" placeholder="Ej.: He avisado al pintor, esperando respuesta..." class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
                 </div>
               </div>
-              <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
-                <button type="button" id="cancel-task-modal" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">${isEdit ? 'Guardar cambios' : 'Crear tarea'}</button>
+              <div class="px-4 sm:px-6 py-3 flex flex-col-reverse sm:flex-row sm:justify-end gap-2 border-t border-slate-100 bg-slate-50/70 shrink-0">
+                <button type="button" id="cancel-task-modal" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700">Cancelar</button>
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">${isEdit ? 'Guardar cambios' : 'Crear tarea'}</button>
               </div>
             </form>
           </div>`;
@@ -1578,20 +1661,20 @@
       if (state.noteModal) {
         const nmStatus = state.noteModal.status === 'en_curso' ? 'En curso' : state.noteModal.status === 'completada' ? 'Hecha' : 'Pendiente';
         modalHtml += `
-          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-            <form id="note-modal-form" class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <form id="note-modal-form" class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
               <div>
                 <h2 class="text-base font-bold text-slate-900">Comentario de seguimiento</h2>
-                <p class="text-xs text-slate-600 mt-1">${esc(state.noteModal.title)} · Estado actual: <strong>${nmStatus}</strong></p>
+                <p class="text-xs text-slate-600 mt-1 break-words">${esc(state.noteModal.title)} · Estado actual: <strong>${nmStatus}</strong></p>
               </div>
               <div class="text-xs">
                 <label class="block font-medium text-slate-700 mb-1">Comentario (se guarda sin cambiar el estado)</label>
                 <textarea id="nm-textarea" name="note" rows="3" maxlength="400" placeholder="Ej.: He avisado al pintor, viene el martes..." class="w-full px-3 py-2 border border-slate-200 rounded-lg">${esc(state.noteModal.staffNote || '')}</textarea>
               </div>
-              <div class="flex flex-wrap justify-end gap-2">
-                <button type="button" id="cancel-note-modal" class="px-3.5 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                ${state.noteModal.status !== 'completada' ? '<button type="button" id="btn-note-and-done" class="px-3.5 py-2 text-xs font-medium border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-800 rounded-lg">Guardar y marcar hecha</button>' : ''}
-                <button type="submit" class="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar comentario</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:flex-wrap sm:justify-end gap-2">
+                <button type="button" id="cancel-note-modal" class="w-full sm:w-auto px-3.5 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                ${state.noteModal.status !== 'completada' ? '<button type="button" id="btn-note-and-done" class="w-full sm:w-auto px-3.5 py-2.5 sm:py-2 text-xs font-medium border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-800 rounded-lg">Guardar y marcar hecha</button>' : ''}
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar comentario</button>
               </div>
             </form>
           </div>`;
@@ -1599,13 +1682,13 @@
 
       if (state.deleteModal && isAdmin) {
         modalHtml += `
-          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <div class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
               <h2 class="text-base font-bold text-slate-900">Eliminar tarea definitivamente</h2>
-              <p class="text-xs text-slate-600">Se borrará la tarea <strong>${esc(state.deleteModal.title)}</strong> para todo el hotel.</p>
-              <div class="flex justify-end gap-2">
-                <button id="cancel-delete-modal" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button id="confirm-delete-modal" class="px-4 py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar</button>
+              <p class="text-xs text-slate-600 break-words">Se borrará la tarea <strong>${esc(state.deleteModal.title)}</strong> para todo el hotel.</p>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button id="cancel-delete-modal" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button id="confirm-delete-modal" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar</button>
               </div>
             </div>
           </div>`;
@@ -1614,34 +1697,57 @@
       if (state.clearRoomModal && isAdmin) {
         const crm = state.clearRoomModal;
         modalHtml += `
-          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
-              <h2 class="text-base font-bold text-slate-900">${crm.mode === 'done' ? 'Eliminar tareas hechas en Hab. ' + esc(crm.room) : 'Vaciar tareas de Hab. ' + esc(crm.room)}</h2>
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <div class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
+              <h2 class="text-base font-bold text-slate-900 break-words">${crm.mode === 'done' ? 'Eliminar tareas hechas en Hab. ' + esc(crm.room) : 'Vaciar tareas de Hab. ' + esc(crm.room)}</h2>
               <p class="text-xs text-slate-600">Se borrarán definitivamente <strong>${crm.list.length}</strong> tareas de la habitación <span class="font-mono-tabular font-semibold">${esc(crm.room)}</span>.</p>
-              <div class="flex justify-end gap-2">
-                <button id="cancel-clear-room" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button id="confirm-clear-room" class="px-4 py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar</button>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button id="cancel-clear-room" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button id="confirm-clear-room" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, eliminar</button>
               </div>
             </div>
           </div>`;
       }
 
+      if (state.editCredModal && isAdmin) {
+        const ec = state.editCredModal;
+        const curCred = state.staffCredentials[ec.uid];
+        modalHtml += `
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <form id="edit-cred-form" class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
+              <div>
+                <h2 class="text-base font-bold text-slate-900 break-words">Guardar contraseña de ${esc(ec.displayName)}</h2>
+                <p class="text-xs text-slate-500 mt-1 break-words">Usuario: <span class="font-mono-tabular font-semibold">${esc(ec.username)}</span>. Este apunte solo es visible para ti como administrador (no cambia la contraseña en Firebase Auth).</p>
+              </div>
+              ${state.editCredErr ? '<div class="bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 text-xs text-rose-900">' + esc(state.editCredErr) + '</div>' : ''}
+              <div class="text-xs">
+                <label class="block font-medium text-slate-700 mb-1">Contraseña asignada *</label>
+                <input id="ec-pass-input" name="pass" type="text" required minlength="1" maxlength="128" value="${esc((curCred && curCred.password) || '')}" placeholder="Escribe la contraseña que le asignaste" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-tabular" />
+              </div>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button type="button" id="cancel-edit-cred" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button type="submit" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white rounded-lg">Guardar clave</button>
+              </div>
+            </form>
+          </div>`;
+      }
+
       if (state.revokeModal && isAdmin) {
         modalHtml += `
-          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
-            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl">
+          <div class="fixed inset-0 z-[60] bg-slate-900/50 flex items-end sm:items-center justify-center p-3 sm:p-4">
+            <div class="bg-white border border-slate-200 rounded-2xl sm:rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-xl">
               <h2 class="text-base font-bold text-slate-900">Revocar acceso</h2>
-              <p class="text-xs text-slate-600">Se eliminará a <strong>${esc(state.revokeModal.displayName)}</strong> (@${esc(state.revokeModal.username)}) del personal autorizado.</p>
-              <div class="flex justify-end gap-2">
-                <button id="cancel-revoke-modal" class="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
-                <button id="confirm-revoke-modal" class="px-4 py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, revocar</button>
+              <p class="text-xs text-slate-600 break-words">Se eliminará a <strong>${esc(state.revokeModal.displayName)}</strong> (@${esc(state.revokeModal.username)}) del personal autorizado.</p>
+              <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <button id="cancel-revoke-modal" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium border border-slate-200 rounded-lg text-slate-700">Cancelar</button>
+                <button id="confirm-revoke-modal" class="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg">Sí, revocar</button>
               </div>
             </div>
           </div>`;
       }
 
       root.innerHTML = `
-        <header class="bg-white border-b border-slate-200 px-4 sm:px-6 py-3.5 flex items-center justify-between gap-8">
+        <header class="bg-white border-b border-slate-200 px-3.5 sm:px-6 py-3 sm:py-3.5 flex items-center justify-between gap-4 sm:gap-8">
           <span class="text-lg font-bold font-display text-slate-900 whitespace-nowrap shrink-0">HotelTareas</span>
           <nav class="hidden md:flex items-center gap-6 text-sm font-medium">
             <button data-tab="tareas" class="whitespace-nowrap shrink-0 ${state.tab === 'tareas' ? 'text-teal-700 underline underline-offset-8' : 'text-slate-600 hover:text-slate-900'}">Plantas y Habitaciones</button>
@@ -1653,12 +1759,12 @@
           </div>
         </header>
         ${isAdmin ? `
-          <nav class="md:hidden bg-white border-b border-slate-200 px-4 py-2 flex items-center gap-2 text-xs font-medium">
-            <button data-tab="tareas" class="px-3 py-1.5 rounded-md whitespace-nowrap ${state.tab === 'tareas' ? 'bg-teal-700 text-white' : 'text-slate-600'}">Plantas y Habitaciones</button>
-            <button data-tab="personal" class="px-3 py-1.5 rounded-md whitespace-nowrap ${state.tab === 'personal' ? 'bg-teal-700 text-white' : 'text-slate-600'}">Personal</button>
+          <nav class="md:hidden bg-white border-b border-slate-200 px-3.5 py-2 flex items-center gap-2 text-xs font-medium overflow-x-auto">
+            <button data-tab="tareas" class="px-3 py-2 rounded-md whitespace-nowrap shrink-0 ${state.tab === 'tareas' ? 'bg-teal-700 text-white' : 'text-slate-600'}">Plantas y Habitaciones</button>
+            <button data-tab="personal" class="px-3 py-2 rounded-md whitespace-nowrap shrink-0 ${state.tab === 'personal' ? 'bg-teal-700 text-white' : 'text-slate-600'}">Personal</button>
           </nav>
         ` : ''}
-        <main class="max-w-6xl mx-auto p-4 sm:p-6">
+        <main class="max-w-6xl mx-auto p-3.5 sm:p-6">
           ${state.authError ? '<div class="mb-4 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-xs text-rose-900">' + esc(state.authError) + '</div>' : ''}
           ${mainHtml}
         </main>
@@ -1754,6 +1860,26 @@
         if (sfUser) sfUser.oninput = () => { userEdited = true; };
         if (sfName && sfUser) sfName.oninput = () => { if (!userEdited) sfUser.value = normalizeUsername(sfName.value); };
 
+        const tPassBtn = document.getElementById('toggle-create-staff-pass');
+        const sfPass = document.getElementById('sf-pass');
+        if (tPassBtn && sfPass) {
+          tPassBtn.onclick = () => {
+            state.showCreateStaffPass = !state.showCreateStaffPass;
+            sfPass.type = state.showCreateStaffPass ? 'text' : 'password';
+            tPassBtn.textContent = state.showCreateStaffPass ? 'Ocultar' : 'Ver';
+          };
+        }
+
+        const staffSearchEl = document.getElementById('staff-search-input');
+        if (staffSearchEl) {
+          staffSearchEl.oninput = (e) => {
+            state.staffSearch = e.target.value;
+            render();
+            const el = document.getElementById('staff-search-input');
+            if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+          };
+        }
+
         const csForm = document.getElementById('create-staff-form');
         if (csForm) {
           csForm.onsubmit = async (e) => {
@@ -1764,7 +1890,8 @@
             const fd = new FormData(csForm);
             try {
               const created = await createStaffAccount(fd.get('dname'), fd.get('uname'), fd.get('dept'), String(fd.get('upass') || ''));
-              state.staffFormMsg = 'Usuario "' + created + '" creado correctamente.';
+              state.staffFormMsg = 'Usuario "' + created + '" creado. Usuario y contraseña guardados en la lista.';
+              state.showCreateStaffPass = false;
               csForm.reset();
             } catch (err) {
               const f = formatAuthErr(err);
@@ -1774,6 +1901,54 @@
             render();
           };
         }
+        root.querySelectorAll('[data-toggle-pass]').forEach(b => {
+          b.onclick = () => {
+            const uid = b.getAttribute('data-toggle-pass');
+            state.visiblePasswords[uid] = !state.visiblePasswords[uid];
+            render();
+          };
+        });
+        root.querySelectorAll('[data-copy-cred]').forEach(b => {
+          b.onclick = async () => {
+            const key = b.getAttribute('data-copy-cred');
+            const val = b.getAttribute('data-copy-val') || '';
+            try {
+              await navigator.clipboard.writeText(val);
+              state.copiedCredKey = key;
+              render();
+              setTimeout(() => {
+                if (state.copiedCredKey === key) { state.copiedCredKey = ''; render(); }
+              }, 2000);
+            } catch {}
+          };
+        });
+        root.querySelectorAll('[data-copy-both]').forEach(b => {
+          b.onclick = async () => {
+            const key = b.getAttribute('data-copy-both');
+            const uid = b.getAttribute('data-copy-uid');
+            const st = state.staffUsers.find(x => x.uid === uid);
+            const cred = state.staffCredentials[uid];
+            if (!st || !cred) return;
+            try {
+              await navigator.clipboard.writeText('Usuario: ' + st.username + '\nContraseña: ' + cred.password);
+              state.copiedCredKey = key;
+              render();
+              setTimeout(() => {
+                if (state.copiedCredKey === key) { state.copiedCredKey = ''; render(); }
+              }, 2000);
+            } catch {}
+          };
+        });
+        root.querySelectorAll('[data-edit-cred]').forEach(b => {
+          b.onclick = () => {
+            const st = state.staffUsers.find(x => x.uid === b.getAttribute('data-edit-cred'));
+            if (st) {
+              state.editCredErr = '';
+              state.editCredModal = st;
+              render();
+            }
+          };
+        });
         root.querySelectorAll('[data-toggle-staff]').forEach(b => {
           b.onclick = async () => {
             const st = state.staffUsers.find(x => x.uid === b.getAttribute('data-toggle-staff'));
@@ -2347,11 +2522,51 @@
         };
       }
 
+      const editCredForm = document.getElementById('edit-cred-form');
+      if (editCredForm && state.editCredModal) {
+        document.getElementById('cancel-edit-cred').onclick = () => { state.editCredModal = null; state.editCredErr = ''; render(); };
+        editCredForm.onsubmit = async (e) => {
+          e.preventDefault();
+          const st = state.editCredModal;
+          const cleanPass = String(new FormData(editCredForm).get('pass') || '').trim().slice(0, 128);
+          if (!cleanPass) { state.editCredErr = 'Introduce la contraseña.'; render(); return; }
+          try {
+            const exists = Boolean(state.staffCredentials[st.uid]);
+            if (exists) {
+              await updateDoc(doc(db, 'staffCredentials', st.uid), {
+                username: st.username,
+                password: cleanPass,
+                updatedAt: serverTimestamp()
+              });
+            } else {
+              await setDoc(doc(db, 'staffCredentials', st.uid), {
+                uid: st.uid,
+                username: st.username,
+                password: cleanPass,
+                createdByUid: state.profile.uid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              });
+            }
+            state.editCredModal = null;
+            state.editCredErr = '';
+            render();
+          } catch (err) {
+            state.editCredErr = err && err.message ? err.message : 'No se pudo guardar.';
+            render();
+          }
+        };
+      }
+
       const revBtn = document.getElementById('confirm-revoke-modal');
       if (revBtn && state.revokeModal) {
         document.getElementById('cancel-revoke-modal').onclick = () => { state.revokeModal = null; render(); };
         revBtn.onclick = async () => {
-          await deleteDoc(doc(db, 'staffUsers', state.revokeModal.uid));
+          const uid = state.revokeModal.uid;
+          const batch = writeBatch(db);
+          batch.delete(doc(db, 'staffUsers', uid));
+          batch.delete(doc(db, 'staffCredentials', uid));
+          await batch.commit();
           state.revokeModal = null;
           render();
         };
@@ -2371,6 +2586,7 @@
       state.user = user;
       state.tasks = [];
       state.staffUsers = [];
+      state.staffCredentials = {};
       if (user) {
         state.profile = await resolveProfile(user);
         state.authReady = true;
@@ -2387,3 +2603,4 @@
   </script>
 </body>
 </html>
+
